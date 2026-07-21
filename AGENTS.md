@@ -24,7 +24,7 @@
 - 修改 skill 前，完整阅读适用的 `skill-creator` 规范和该 skill 的现有 `SKILL.md`。
 - 修改完成后，运行 `skill-creator/scripts/quick_validate.py` 校验对应的 skill 目录。
 - 更新 `agents/openai.yaml` 后，确认 `display_name`、`short_description` 和 `default_prompt` 与 `SKILL.md` 一致。
-- 运行 `scripts/sync-skills.ps1 -WhatIf`，确认同步预演无错误。
+- 在 Windows 运行 `scripts/cmd/sync-skills.bat -WhatIf`，或在 macOS/Linux 运行 `scripts/bash/sync-skills.sh --what-if`，确认同步预演无错误。
 - 检查 Codex 与 Claude Code 中的目标路径是否指向同一个源 skill，避免出现不同步的副本。
 
 ## Git 约定

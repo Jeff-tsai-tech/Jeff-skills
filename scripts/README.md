@@ -1,0 +1,36 @@
+# 同步脚本
+
+`scripts/` 按运行平台分目录：
+
+- `cmd/`：不依赖 PowerShell 的 Windows Batch 同步实现。
+- `bash/`：macOS 与 Linux 共用的 Bash 同步实现。
+
+两个实现都会根据脚本所在位置定位项目根目录，扫描项目 `skills/` 下包含 `SKILL.md` 的非隐藏目录，并在 `~/.codex/skills` 中创建指向它们的目录链接，不依赖 `~/.agents/skills`。遇到同名的普通目录、文件或指向其他目标的链接时，脚本会保留原路径并返回错误。启用清理选项后，脚本会删除源目录中已经不存在的非隐藏 skill 链接。
+
+## macOS 与 Linux
+
+```bash
+./scripts/bash/sync-skills.sh --what-if
+./scripts/bash/sync-skills.sh
+./scripts/bash/sync-skills.sh --prune
+```
+
+可用选项：
+
+- `--source-skills PATH`：覆盖默认的项目 `skills/` 源目录。
+- `--codex-skills PATH`：指定目标目录。
+- `--prune`：删除失效的 skill 符号链接。
+- `--what-if`：只显示计划执行的创建与删除操作。
+
+## Windows
+
+在命令提示符或 PowerShell 中运行：
+
+```bat
+scripts\cmd\sync-skills.bat -WhatIf
+scripts\cmd\sync-skills.bat -Prune
+```
+
+默认源目录同样是项目 `skills/`；可用 `-SourceSkills PATH` 和 `-CodexSkills PATH` 覆盖源目录与目标目录。脚本只使用 Windows 自带的 `cmd.exe` 命令创建和维护 Junction，不再调用 PowerShell。
+
+也可以在资源管理器中双击运行；建议先使用 `-WhatIf` 预览将要创建的 Junction。
