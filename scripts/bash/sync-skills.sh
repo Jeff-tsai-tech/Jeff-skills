@@ -6,12 +6,13 @@ usage() {
     cat <<'EOF'
 Usage: sync-skills.sh [options]
 
-Create Codex skill links from this repository's skills directory.
+Create Codex and Claude Code skill links from this repository's skills directory.
 
 Options:
   --source-skills PATH  Source directory (default: <project>/skills)
-  --codex-skills PATH   Destination directory (default: ~/.codex/skills)
-  --prune               Remove stale, non-hidden skill links
+  --codex-skills PATH   Codex destination (default: ~/.codex/skills)
+  --claude-skills PATH  Claude Code destination (default: ~/.claude/skills)
+  --prune               Remove stale links managed by this source directory
   --what-if             Show planned changes without applying them
   -h, --help            Show this help
 EOF
@@ -26,11 +27,40 @@ warn() {
     printf 'warning: %s\n' "$*" >&2
 }
 
-absolute_path() {
-    case "$1" in
-        /*) printf '%s\n' "$1" ;;
-        *) printf '%s/%s\n' "$PWD" "$1" ;;
+normalize_absolute_path() {
+    local input=$1
+    local absolute
+    local component
+    local index
+    local -a components=()
+    local -a normalized=()
+
+    case "$input" in
+        /*) absolute=$input ;;
+        *) absolute=$PWD/$input ;;
     esac
+
+    IFS='/' read -r -a components <<< "$absolute"
+    for component in "${components[@]}"; do
+        case "$component" in
+            ''|.) ;;
+            ..)
+                index=${#normalized[@]}
+                if (( index > 0 )); then
+                    unset 'normalized[index-1]'
+                fi
+                ;;
+            *) normalized[${#normalized[@]}]=$component ;;
+        esac
+    done
+
+    if (( ${#normalized[@]} == 0 )); then
+        printf '/\n'
+        return
+    fi
+
+    local IFS=/
+    printf '/%s\n' "${normalized[*]}"
 }
 
 source_has_name() {
@@ -38,7 +68,7 @@ source_has_name() {
     local index=0
 
     while (( index < source_skill_count )); do
-        if [[ "${source_skill_names[index]}" == "$candidate" ]]; then
+        if [[ ${source_skill_names[index]} == "$candidate" ]]; then
             return 0
         fi
         index=$((index + 1))
@@ -46,13 +76,128 @@ source_has_name() {
     return 1
 }
 
+stored_link_target() {
+    local entry=$1
+    local raw_target
+    local entry_parent
+
+    raw_target=$(readlink "$entry") || return 1
+    case "$raw_target" in
+        /*) normalize_absolute_path "$raw_target" ;;
+        *)
+            entry_parent=${entry%/*}
+            normalize_absolute_path "$entry_parent/$raw_target"
+            ;;
+    esac
+}
+
+inspect_target_root() {
+    local index=$1
+    local configured_root=$2
+    local label=${platform_labels[index]}
+    local resolved_root
+
+    if [[ -d $configured_root ]]; then
+        resolved_root=$(cd -P -- "$configured_root" && pwd) || {
+            warn "[$label] cannot resolve destination directory: $configured_root"
+            errors=$((errors + 1))
+            target_roots[index]=$(normalize_absolute_path "$configured_root")
+            target_exists[index]=0
+            return
+        }
+        target_roots[index]=$resolved_root
+        target_exists[index]=1
+    elif [[ -e $configured_root || -L $configured_root ]]; then
+        warn "[$label] skills path is not a directory: $(normalize_absolute_path "$configured_root")"
+        errors=$((errors + 1))
+        target_roots[index]=$(normalize_absolute_path "$configured_root")
+        target_exists[index]=0
+    else
+        target_roots[index]=$(normalize_absolute_path "$configured_root")
+        target_exists[index]=0
+    fi
+}
+
+preflight_destination() {
+    local platform_index=$1
+    local source_index=$2
+    local label=${platform_labels[platform_index]}
+    local root=${target_roots[platform_index]}
+    local root_exists=${target_exists[platform_index]}
+    local name=${source_skill_names[source_index]}
+    local source=${source_skill_paths[source_index]}
+    local destination=$root/$name
+    local source_target
+    local destination_target
+
+    if (( root_exists )) && [[ -e $destination || -L $destination ]]; then
+        if [[ -L $destination && -d $destination ]]; then
+            source_target=$(cd -P -- "$source" && pwd)
+            destination_target=$(cd -P -- "$destination" && pwd)
+            if [[ $destination_target == "$source_target" ]]; then
+                kept=$((kept + 1))
+                printf '[%s] keep: %s\n' "$label" "$name"
+                return
+            fi
+            warn "[$label] existing link has different target: $destination -> $(readlink "$destination")"
+        elif [[ -L $destination ]]; then
+            warn "[$label] existing broken or non-directory link blocks sync: $destination -> $(readlink "$destination")"
+        else
+            warn "[$label] existing non-link path blocks sync: $destination"
+        fi
+        errors=$((errors + 1))
+        return
+    fi
+
+    create_platforms[${#create_platforms[@]}]=$platform_index
+    create_names[${#create_names[@]}]=$name
+    create_sources[${#create_sources[@]}]=$source
+    create_destinations[${#create_destinations[@]}]=$destination
+}
+
+preflight_prune() {
+    local platform_index=$1
+    local label=${platform_labels[platform_index]}
+    local root=${target_roots[platform_index]}
+    local entry
+    local name
+    local target
+    local target_parent
+
+    (( target_exists[platform_index] )) || return
+
+    for entry in "$root"/*; do
+        name=${entry##*/}
+        [[ $name == .* ]] && continue
+        [[ -L $entry ]] || continue
+        source_has_name "$name" && continue
+
+        if ! target=$(stored_link_target "$entry"); then
+            warn "[$label] keep unmanaged link with unreadable target: $entry"
+            continue
+        fi
+        target_parent=${target%/*}
+        [[ -n $target_parent ]] || target_parent=/
+
+        if [[ $target_parent != "$source_root" ]]; then
+            warn "[$label] keep unmanaged link: $entry -> $(readlink "$entry")"
+            continue
+        fi
+
+        prune_platforms[${#prune_platforms[@]}]=$platform_index
+        prune_names[${#prune_names[@]}]=$name
+        prune_entries[${#prune_entries[@]}]=$entry
+    done
+}
+
 script_dir=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || die 'Cannot resolve script directory'
 project_root=$(cd -P -- "$script_dir/../.." && pwd) || die 'Cannot resolve project root'
 
 [[ -n ${HOME:-} ]] || die 'HOME is not set'
 
-source_skills="$project_root/skills"
-codex_skills="$HOME/.codex/skills"
+source_skills=$project_root/skills
+codex_skills=$HOME/.codex/skills
+claude_skills=$HOME/.claude/skills
 prune=0
 what_if=0
 
@@ -74,6 +219,15 @@ while (( $# > 0 )); do
             ;;
         --codex-skills=*)
             codex_skills=${1#*=}
+            shift
+            ;;
+        --claude-skills)
+            (( $# >= 2 )) || die '--claude-skills requires a path'
+            claude_skills=$2
+            shift 2
+            ;;
+        --claude-skills=*)
+            claude_skills=${1#*=}
             shift
             ;;
         --prune)
@@ -100,30 +254,38 @@ done
 
 [[ -n $source_skills ]] || die '--source-skills cannot be empty'
 [[ -n $codex_skills ]] || die '--codex-skills cannot be empty'
-[[ -d $source_skills ]] || die "Source skills directory does not exist: $(absolute_path "$source_skills")"
+[[ -n $claude_skills ]] || die '--claude-skills cannot be empty'
+[[ -d $source_skills ]] || die "Source skills directory does not exist: $(normalize_absolute_path "$source_skills")"
 
 source_root=$(cd -P -- "$source_skills" && pwd) || die "Cannot resolve source directory: $source_skills"
-codex_root_exists=0
-
-if [[ -d $codex_skills ]]; then
-    codex_root=$(cd -P -- "$codex_skills" && pwd) || die "Cannot resolve destination directory: $codex_skills"
-    codex_root_exists=1
-elif [[ -e $codex_skills || -L $codex_skills ]]; then
-    die "Codex skills path is not a directory: $(absolute_path "$codex_skills")"
-elif (( what_if )); then
-    codex_root=$(absolute_path "$codex_skills")
-else
-    mkdir -p -- "$codex_skills" || die "Cannot create destination directory: $codex_skills"
-    codex_root=$(cd -P -- "$codex_skills" && pwd) || die "Cannot resolve destination directory: $codex_skills"
-    codex_root_exists=1
-fi
 
 created=0
 kept=0
+pruned=0
 skipped=0
 errors=0
 source_skill_count=0
 source_skill_names=()
+source_skill_paths=()
+platform_labels=('Codex' 'Claude Code')
+target_roots=()
+target_exists=()
+target_ready=(0 0)
+create_platforms=()
+create_names=()
+create_sources=()
+create_destinations=()
+prune_platforms=()
+prune_names=()
+prune_entries=()
+
+inspect_target_root 0 "$codex_skills"
+inspect_target_root 1 "$claude_skills"
+
+if [[ ${target_roots[0]} == "${target_roots[1]}" ]]; then
+    warn 'Codex and Claude Code destinations must be different directories'
+    errors=$((errors + 1))
+fi
 
 shopt -s dotglob nullglob nocasematch
 for source in "$source_root"/*; do
@@ -143,60 +305,93 @@ for source in "$source_root"/*; do
     fi
 
     source_skill_names[source_skill_count]=$name
+    source_skill_paths[source_skill_count]=$source
     source_skill_count=$((source_skill_count + 1))
-    dest="$codex_root/$name"
-
-    if (( codex_root_exists )) && [[ -e $dest || -L $dest ]]; then
-        if [[ -L $dest && -d $dest ]]; then
-            source_target=$(cd -P -- "$source" && pwd)
-            dest_target=$(cd -P -- "$dest" && pwd)
-            if [[ $dest_target == "$source_target" ]]; then
-                kept=$((kept + 1))
-                printf 'keep: %s\n' "$name"
-                continue
-            fi
-            warn "skip existing symlink with different target: $dest -> $(readlink "$dest")"
-        elif [[ -L $dest ]]; then
-            warn "skip existing broken or non-directory symlink: $dest -> $(readlink "$dest")"
-        else
-            warn "skip existing non-symlink path: $dest"
-        fi
-        errors=$((errors + 1))
-        continue
-    fi
-
-    if (( what_if )); then
-        printf 'would create: %s -> %s\n' "$dest" "$source"
-        created=$((created + 1))
-    elif ln -s -- "$source" "$dest"; then
-        created=$((created + 1))
-        printf 'create: %s\n' "$name"
-    else
-        warn "failed to create symlink: $dest -> $source"
-        errors=$((errors + 1))
-    fi
 done
 
-if (( prune && codex_root_exists )); then
-    for entry in "$codex_root"/*; do
-        name=${entry##*/}
-        [[ $name == .* ]] && continue
-        [[ -L $entry ]] || continue
-        if [[ -e $entry && ! -d $entry ]]; then
-            continue
-        fi
-        source_has_name "$name" && continue
+index=0
+while (( index < source_skill_count )); do
+    preflight_destination 0 "$index"
+    preflight_destination 1 "$index"
+    index=$((index + 1))
+done
 
-        if (( what_if )); then
-            printf 'would prune: %s\n' "$name"
-        elif rm -- "$entry"; then
-            printf 'prune: %s\n' "$name"
-        else
-            warn "failed to prune symlink: $entry"
-            errors=$((errors + 1))
-        fi
-    done
+if (( prune )); then
+    preflight_prune 0
+    preflight_prune 1
 fi
 
-printf 'Done. created=%d kept=%d skipped=%d errors=%d\n' "$created" "$kept" "$skipped" "$errors"
+if (( errors > 0 )); then
+    printf 'Done. created=0 kept=%d pruned=0 skipped=%d errors=%d\n' "$kept" "$skipped" "$errors"
+    exit 1
+fi
+
+if (( what_if )); then
+    index=0
+    while (( index < ${#create_names[@]} )); do
+        printf '[%s] would create: %s -> %s\n' \
+            "${platform_labels[create_platforms[index]]}" \
+            "${create_destinations[index]}" \
+            "${create_sources[index]}"
+        index=$((index + 1))
+    done
+
+    index=0
+    while (( index < ${#prune_names[@]} )); do
+        printf '[%s] would prune: %s\n' \
+            "${platform_labels[prune_platforms[index]]}" \
+            "${prune_names[index]}"
+        index=$((index + 1))
+    done
+
+    printf 'Done. created=%d kept=%d pruned=%d skipped=%d errors=0\n' \
+        "${#create_names[@]}" "$kept" "${#prune_names[@]}" "$skipped"
+    exit 0
+fi
+
+index=0
+while (( index < 2 )); do
+    if (( target_exists[index] )); then
+        target_ready[index]=1
+    elif mkdir -p -- "${target_roots[index]}"; then
+        target_ready[index]=1
+    else
+        warn "[${platform_labels[index]}] cannot create destination directory: ${target_roots[index]}"
+        errors=$((errors + 1))
+    fi
+    index=$((index + 1))
+done
+
+index=0
+while (( index < ${#create_names[@]} )); do
+    platform_index=${create_platforms[index]}
+    if (( target_ready[platform_index] )); then
+        if ln -s -- "${create_sources[index]}" "${create_destinations[index]}"; then
+            created=$((created + 1))
+            printf '[%s] create: %s\n' "${platform_labels[platform_index]}" "${create_names[index]}"
+        else
+            warn "[${platform_labels[platform_index]}] failed to create link: ${create_destinations[index]} -> ${create_sources[index]}"
+            errors=$((errors + 1))
+        fi
+    fi
+    index=$((index + 1))
+done
+
+index=0
+while (( index < ${#prune_names[@]} )); do
+    platform_index=${prune_platforms[index]}
+    if (( target_ready[platform_index] )); then
+        if rm -- "${prune_entries[index]}"; then
+            pruned=$((pruned + 1))
+            printf '[%s] prune: %s\n' "${platform_labels[platform_index]}" "${prune_names[index]}"
+        else
+            warn "[${platform_labels[platform_index]}] failed to prune link: ${prune_entries[index]}"
+            errors=$((errors + 1))
+        fi
+    fi
+    index=$((index + 1))
+done
+
+printf 'Done. created=%d kept=%d pruned=%d skipped=%d errors=%d\n' \
+    "$created" "$kept" "$pruned" "$skipped" "$errors"
 (( errors == 0 )) || exit 1

@@ -4,6 +4,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 for %%I in ("%~dp0..\..") do set "PROJECT_ROOT=%%~fI"
 set "SOURCE_SKILLS=%PROJECT_ROOT%\skills"
 set "CODEX_SKILLS=%USERPROFILE%\.codex\skills"
+set "CLAUDE_SKILLS=%USERPROFILE%\.claude\skills"
 set "PRUNE=0"
 set "WHAT_IF=0"
 
@@ -11,8 +12,10 @@ set "WHAT_IF=0"
 if "%~1"=="" goto args_done
 if /I "%~1"=="-SourceSkills" goto set_source
 if /I "%~1"=="--source-skills" goto set_source
-if /I "%~1"=="-CodexSkills" goto set_destination
-if /I "%~1"=="--codex-skills" goto set_destination
+if /I "%~1"=="-CodexSkills" goto set_codex_destination
+if /I "%~1"=="--codex-skills" goto set_codex_destination
+if /I "%~1"=="-ClaudeSkills" goto set_claude_destination
+if /I "%~1"=="--claude-skills" goto set_claude_destination
 if /I "%~1"=="-Prune" goto enable_prune
 if /I "%~1"=="--prune" goto enable_prune
 if /I "%~1"=="-WhatIf" goto enable_what_if
@@ -25,24 +28,27 @@ if /I "%~1"=="/?" goto show_help
 exit /b 2
 
 :set_source
-if "%~2"=="" goto source_argument_missing
+if "%~2"=="" goto argument_missing
 set "SOURCE_SKILLS=%~2"
 shift
 shift
 goto parse_args
 
-:source_argument_missing
->&2 echo error: %~1 requires a path
-exit /b 2
-
-:set_destination
-if "%~2"=="" goto destination_argument_missing
+:set_codex_destination
+if "%~2"=="" goto argument_missing
 set "CODEX_SKILLS=%~2"
 shift
 shift
 goto parse_args
 
-:destination_argument_missing
+:set_claude_destination
+if "%~2"=="" goto argument_missing
+set "CLAUDE_SKILLS=%~2"
+shift
+shift
+goto parse_args
+
+:argument_missing
 >&2 echo error: %~1 requires a path
 exit /b 2
 
@@ -59,152 +65,266 @@ goto parse_args
 :show_help
 echo Usage: sync-skills.bat [options]
 echo.
-echo Create Codex skill junctions from this repository's skills directory.
+echo Create Codex and Claude Code skill junctions from this repository's skills directory.
 echo.
 echo Options:
 echo   -SourceSkills PATH  Override the project skills source directory
-echo   -CodexSkills PATH   Set the destination directory
-echo   -Prune              Remove stale, non-hidden skill junctions
+echo   -CodexSkills PATH   Set the Codex destination directory
+echo   -ClaudeSkills PATH  Set the Claude Code destination directory
+echo   -Prune              Remove stale junctions managed by this source directory
 echo   -WhatIf             Show planned changes without applying them
 echo   -Help, --help, /?   Show this help
 exit /b 0
 
 :args_done
 if not defined SOURCE_SKILLS goto source_not_defined
-if not defined CODEX_SKILLS goto destination_not_defined
+if not defined CODEX_SKILLS goto codex_destination_not_defined
+if not defined CLAUDE_SKILLS goto claude_destination_not_defined
 for %%I in ("%SOURCE_SKILLS%") do set "SOURCE_SKILLS=%%~fI"
 for %%I in ("%CODEX_SKILLS%") do set "CODEX_SKILLS=%%~fI"
+for %%I in ("%CLAUDE_SKILLS%") do set "CLAUDE_SKILLS=%%~fI"
 if not exist "%SOURCE_SKILLS%\." goto source_not_found
 
-set "DESTINATION_EXISTS=0"
-if exist "%CODEX_SKILLS%\." goto destination_ready
-if exist "%CODEX_SKILLS%" goto destination_not_directory
-if "%WHAT_IF%"=="1" goto scan_source
-mkdir "%CODEX_SKILLS%" >nul 2>&1
-if errorlevel 1 goto destination_create_failed
+set /a CREATED=0 >nul
+set /a KEPT=0 >nul
+set /a PRUNED=0 >nul
+set /a SKIPPED=0 >nul
+set /a ERRORS=0 >nul
+set /a PLANNED_CREATED=0 >nul
+set /a PLANNED_PRUNED=0 >nul
 
-:destination_ready
-set "DESTINATION_EXISTS=1"
-goto scan_source
+call :inspect_root "Codex" "%CODEX_SKILLS%" CODEX_EXISTS
+call :inspect_root "Claude Code" "%CLAUDE_SKILLS%" CLAUDE_EXISTS
+if /I "%CODEX_SKILLS%"=="%CLAUDE_SKILLS%" call :same_destination_error
+
+for /f "delims=" %%N in ('dir /b /a:d "%SOURCE_SKILLS%\*" 2^>nul') do call :preflight_skill "%%N"
+
+if not "%PRUNE%"=="1" goto preflight_complete
+if "%CODEX_EXISTS%"=="1" for /f "delims=" %%N in ('dir /b /a:l "%CODEX_SKILLS%\*" 2^>nul') do call :preflight_prune "Codex" "%CODEX_SKILLS%" "%%N"
+if "%CLAUDE_EXISTS%"=="1" for /f "delims=" %%N in ('dir /b /a:l "%CLAUDE_SKILLS%\*" 2^>nul') do call :preflight_prune "Claude Code" "%CLAUDE_SKILLS%" "%%N"
+
+:preflight_complete
+if %ERRORS% GTR 0 goto preflight_failed
+if "%WHAT_IF%"=="1" goto what_if_complete
+
+call :ensure_root "Codex" "%CODEX_SKILLS%" CODEX_READY
+call :ensure_root "Claude Code" "%CLAUDE_SKILLS%" CLAUDE_READY
+
+for /f "delims=" %%N in ('dir /b /a:d "%SOURCE_SKILLS%\*" 2^>nul') do call :apply_skill "%%N"
+
+if not "%PRUNE%"=="1" goto summary
+if "%CODEX_READY%"=="1" for /f "delims=" %%N in ('dir /b /a:l "%CODEX_SKILLS%\*" 2^>nul') do call :apply_prune "Codex" "%CODEX_SKILLS%" "%%N"
+if "%CLAUDE_READY%"=="1" for /f "delims=" %%N in ('dir /b /a:l "%CLAUDE_SKILLS%\*" 2^>nul') do call :apply_prune "Claude Code" "%CLAUDE_SKILLS%" "%%N"
+goto summary
+
+:what_if_complete
+set "CREATED=%PLANNED_CREATED%"
+set "PRUNED=%PLANNED_PRUNED%"
+goto summary
+
+:preflight_failed
+set "CREATED=0"
+set "PRUNED=0"
+
+:summary
+echo Done. created=%CREATED% kept=%KEPT% pruned=%PRUNED% skipped=%SKIPPED% errors=%ERRORS%
+if %ERRORS% GTR 0 exit /b 1
+exit /b 0
 
 :source_not_defined
 >&2 echo error: source skills path is not defined
 exit /b 1
 
-:destination_not_defined
+:codex_destination_not_defined
 >&2 echo error: Codex skills path is not defined
+exit /b 1
+
+:claude_destination_not_defined
+>&2 echo error: Claude Code skills path is not defined
 exit /b 1
 
 :source_not_found
 >&2 echo error: source skills directory does not exist: "%SOURCE_SKILLS%"
 exit /b 1
 
-:destination_not_directory
->&2 echo error: Codex skills path is not a directory: "%CODEX_SKILLS%"
-exit /b 1
-
-:destination_create_failed
->&2 echo error: cannot create destination directory: "%CODEX_SKILLS%"
-exit /b 1
-
-:scan_source
-set /a CREATED=0 >nul
-set /a KEPT=0 >nul
-set /a SKIPPED=0 >nul
-set /a ERRORS=0 >nul
-
-for /f "delims=" %%N in ('dir /b /a:d "%SOURCE_SKILLS%\*" 2^>nul') do call :process_skill "%%N"
-
-if not "%PRUNE%"=="1" goto summary
-if not "%DESTINATION_EXISTS%"=="1" goto summary
-for /f "delims=" %%N in ('dir /b /a:l "%CODEX_SKILLS%\*" 2^>nul') do call :prune_link "%%N"
-
-:summary
-echo Done. created=%CREATED% kept=%KEPT% skipped=%SKIPPED% errors=%ERRORS%
-if %ERRORS% GTR 0 exit /b 1
+:same_destination_error
+>&2 echo warning: Codex and Claude Code destinations must be different directories
+set /a ERRORS+=1 >nul
 exit /b 0
 
-:process_skill
-set "NAME=%~1"
-if "%NAME:~0,1%"=="." goto skill_hidden
-set "SOURCE=%SOURCE_SKILLS%\%NAME%"
-if not exist "%SOURCE%\SKILL.md" goto skill_no_manifest
-if exist "%SOURCE%\SKILL.md\." goto skill_no_manifest
-set "DESTINATION=%CODEX_SKILLS%\%NAME%"
-set "LINK_TARGET="
-for /f "tokens=2 delims=[]" %%T in ('dir /a:l "%CODEX_SKILLS%\*" 2^>nul ^| findstr /L /C:" %NAME% [" ^| findstr /C:"<JUNCTION>" /C:"<SYMLINKD>"') do set "LINK_TARGET=%%T"
-if defined LINK_TARGET goto skill_existing_link
-if exist "%DESTINATION%\." goto skill_existing_path
-if exist "%DESTINATION%" goto skill_existing_path
-goto skill_create
+:inspect_root
+set "ROOT_LABEL=%~1"
+set "ROOT_PATH=%~2"
+set "%~3=0"
+if exist "%ROOT_PATH%\." goto inspect_root_ready
+if exist "%ROOT_PATH%" goto inspect_root_not_directory
+exit /b 0
 
-:skill_hidden
+:inspect_root_ready
+set "%~3=1"
+exit /b 0
+
+:inspect_root_not_directory
+>&2 echo warning: [%ROOT_LABEL%] skills path is not a directory: "%ROOT_PATH%"
+set /a ERRORS+=1 >nul
+exit /b 0
+
+:preflight_skill
+set "NAME=%~1"
+if "%NAME:~0,1%"=="." goto preflight_skill_hidden
+set "SOURCE=%SOURCE_SKILLS%\%NAME%"
+if not exist "%SOURCE%\SKILL.md" goto preflight_skill_no_manifest
+if exist "%SOURCE%\SKILL.md\." goto preflight_skill_no_manifest
+call :preflight_destination "Codex" "%CODEX_SKILLS%" "%CODEX_EXISTS%"
+call :preflight_destination "Claude Code" "%CLAUDE_SKILLS%" "%CLAUDE_EXISTS%"
+exit /b 0
+
+:preflight_skill_hidden
 set /a SKIPPED+=1 >nul
 echo skip hidden: "%NAME%"
 exit /b 0
 
-:skill_no_manifest
+:preflight_skill_no_manifest
 set /a SKIPPED+=1 >nul
 echo skip no SKILL.md: "%NAME%"
 exit /b 0
 
-:skill_existing_link
+:preflight_destination
+set "PLATFORM_LABEL=%~1"
+set "DESTINATION_ROOT=%~2"
+set "DESTINATION_ROOT_EXISTS=%~3"
+set "DESTINATION=%DESTINATION_ROOT%\%NAME%"
+set "LINK_TARGET="
+if "%DESTINATION_ROOT_EXISTS%"=="1" for /f "tokens=2 delims=[]" %%T in ('dir /a:l "%DESTINATION_ROOT%\*" 2^>nul ^| findstr /L /C:" %NAME% [" ^| findstr /C:"<JUNCTION>" /C:"<SYMLINKD>"') do set "LINK_TARGET=%%T"
+if defined LINK_TARGET goto preflight_existing_link
+if "%DESTINATION_ROOT_EXISTS%"=="1" if exist "%DESTINATION%\." goto preflight_existing_path
+if "%DESTINATION_ROOT_EXISTS%"=="1" if exist "%DESTINATION%" goto preflight_existing_path
+if "%WHAT_IF%"=="1" goto preflight_would_create
+exit /b 0
+
+:preflight_existing_link
 for %%I in ("%LINK_TARGET%") do set "LINK_TARGET=%%~fI"
-if /I "%LINK_TARGET%"=="%SOURCE%" goto skill_keep
->&2 echo warning: skip existing junction with different target: "%DESTINATION%" points to "%LINK_TARGET%"
+if /I "%LINK_TARGET%"=="%SOURCE%" goto preflight_keep
+>&2 echo warning: [%PLATFORM_LABEL%] existing junction has different target: "%DESTINATION%" points to "%LINK_TARGET%"
 set /a ERRORS+=1 >nul
 exit /b 0
 
-:skill_existing_path
->&2 echo warning: skip existing non-junction path: "%DESTINATION%"
+:preflight_existing_path
+>&2 echo warning: [%PLATFORM_LABEL%] existing non-junction path blocks sync: "%DESTINATION%"
 set /a ERRORS+=1 >nul
 exit /b 0
 
-:skill_keep
+:preflight_keep
 set /a KEPT+=1 >nul
-echo keep: "%NAME%"
+echo [%PLATFORM_LABEL%] keep: "%NAME%"
 exit /b 0
 
-:skill_create
-if "%WHAT_IF%"=="1" goto skill_would_create
-mklink /J "%DESTINATION%" "%SOURCE%" >nul
-if errorlevel 1 goto skill_create_failed
-set /a CREATED+=1 >nul
-echo create: "%NAME%"
+:preflight_would_create
+set /a PLANNED_CREATED+=1 >nul
+echo [%PLATFORM_LABEL%] would create: "%DESTINATION%" from "%SOURCE%"
 exit /b 0
 
-:skill_would_create
-set /a CREATED+=1 >nul
-echo would create: "%DESTINATION%" from "%SOURCE%"
+:preflight_prune
+set "PLATFORM_LABEL=%~1"
+set "DESTINATION_ROOT=%~2"
+set "NAME=%~3"
+if "%NAME:~0,1%"=="." exit /b 0
+if not exist "%SOURCE_SKILLS%\%NAME%\SKILL.md" goto preflight_prune_candidate
+if exist "%SOURCE_SKILLS%\%NAME%\SKILL.md\." goto preflight_prune_candidate
 exit /b 0
 
-:skill_create_failed
->&2 echo warning: failed to create junction: "%DESTINATION%" from "%SOURCE%"
+:preflight_prune_candidate
+call :read_managed_link_target "%DESTINATION_ROOT%" "%NAME%"
+if not defined LINK_TARGET exit /b 0
+for %%I in ("%LINK_TARGET%\..") do set "LINK_PARENT=%%~fI"
+if /I not "%LINK_PARENT%"=="%SOURCE_SKILLS%" goto preflight_keep_unmanaged
+if "%WHAT_IF%"=="1" goto preflight_would_prune
+exit /b 0
+
+:preflight_keep_unmanaged
+>&2 echo warning: [%PLATFORM_LABEL%] keep unmanaged junction: "%DESTINATION_ROOT%\%NAME%" points to "%LINK_TARGET%"
+exit /b 0
+
+:preflight_would_prune
+set /a PLANNED_PRUNED+=1 >nul
+echo [%PLATFORM_LABEL%] would prune: "%NAME%"
+exit /b 0
+
+:read_managed_link_target
+set "LINK_ROOT=%~1"
+set "LINK_NAME=%~2"
+set "LINK_TARGET="
+for /f "tokens=2 delims=[]" %%T in ('dir /a:l "%LINK_ROOT%\*" 2^>nul ^| findstr /L /C:" %LINK_NAME% [" ^| findstr /C:"<JUNCTION>" /C:"<SYMLINKD>"') do set "LINK_TARGET=%%T"
+if defined LINK_TARGET for %%I in ("%LINK_TARGET%") do set "LINK_TARGET=%%~fI"
+exit /b 0
+
+:ensure_root
+set "ROOT_LABEL=%~1"
+set "ROOT_PATH=%~2"
+set "%~3=0"
+if exist "%ROOT_PATH%\." goto ensure_root_ready
+mkdir "%ROOT_PATH%" >nul 2>&1
+if errorlevel 1 goto ensure_root_failed
+
+:ensure_root_ready
+set "%~3=1"
+exit /b 0
+
+:ensure_root_failed
+>&2 echo warning: [%ROOT_LABEL%] cannot create destination directory: "%ROOT_PATH%"
 set /a ERRORS+=1 >nul
 exit /b 0
 
-:prune_link
+:apply_skill
 set "NAME=%~1"
 if "%NAME:~0,1%"=="." exit /b 0
-set "DESTINATION=%CODEX_SKILLS%\%NAME%"
-dir /a:l "%CODEX_SKILLS%\*" 2>nul | findstr /L /C:" %NAME% [" | findstr /C:"<JUNCTION>" /C:"<SYMLINKD>" >nul
-if errorlevel 1 exit /b 0
-if not exist "%SOURCE_SKILLS%\%NAME%\SKILL.md" goto prune_stale
-if exist "%SOURCE_SKILLS%\%NAME%\SKILL.md\." goto prune_stale
+set "SOURCE=%SOURCE_SKILLS%\%NAME%"
+if not exist "%SOURCE%\SKILL.md" exit /b 0
+if exist "%SOURCE%\SKILL.md\." exit /b 0
+call :apply_destination "Codex" "%CODEX_SKILLS%" "%CODEX_READY%"
+call :apply_destination "Claude Code" "%CLAUDE_SKILLS%" "%CLAUDE_READY%"
 exit /b 0
 
-:prune_stale
-if "%WHAT_IF%"=="1" goto would_prune
-rmdir "%DESTINATION%" >nul 2>&1
-if errorlevel 1 goto prune_failed
-echo prune: "%NAME%"
+:apply_destination
+set "PLATFORM_LABEL=%~1"
+set "DESTINATION_ROOT=%~2"
+set "DESTINATION_READY=%~3"
+if not "%DESTINATION_READY%"=="1" exit /b 0
+set "DESTINATION=%DESTINATION_ROOT%\%NAME%"
+if exist "%DESTINATION%\." exit /b 0
+if exist "%DESTINATION%" exit /b 0
+mklink /J "%DESTINATION%" "%SOURCE%" >nul
+if errorlevel 1 goto apply_create_failed
+set /a CREATED+=1 >nul
+echo [%PLATFORM_LABEL%] create: "%NAME%"
 exit /b 0
 
-:would_prune
-echo would prune: "%NAME%"
+:apply_create_failed
+>&2 echo warning: [%PLATFORM_LABEL%] failed to create junction: "%DESTINATION%" from "%SOURCE%"
+set /a ERRORS+=1 >nul
 exit /b 0
 
-:prune_failed
->&2 echo warning: failed to prune junction: "%DESTINATION%"
+:apply_prune
+set "PLATFORM_LABEL=%~1"
+set "DESTINATION_ROOT=%~2"
+set "NAME=%~3"
+if "%NAME:~0,1%"=="." exit /b 0
+if not exist "%SOURCE_SKILLS%\%NAME%\SKILL.md" goto apply_prune_candidate
+if exist "%SOURCE_SKILLS%\%NAME%\SKILL.md\." goto apply_prune_candidate
+exit /b 0
+
+:apply_prune_candidate
+call :read_managed_link_target "%DESTINATION_ROOT%" "%NAME%"
+if not defined LINK_TARGET exit /b 0
+for %%I in ("%LINK_TARGET%\..") do set "LINK_PARENT=%%~fI"
+if /I not "%LINK_PARENT%"=="%SOURCE_SKILLS%" exit /b 0
+rmdir "%DESTINATION_ROOT%\%NAME%" >nul 2>&1
+if errorlevel 1 goto apply_prune_failed
+set /a PRUNED+=1 >nul
+echo [%PLATFORM_LABEL%] prune: "%NAME%"
+exit /b 0
+
+:apply_prune_failed
+>&2 echo warning: [%PLATFORM_LABEL%] failed to prune junction: "%DESTINATION_ROOT%\%NAME%"
 set /a ERRORS+=1 >nul
 exit /b 0
