@@ -107,6 +107,11 @@ inspect_target_root() {
         }
         target_roots[index]=$resolved_root
         target_exists[index]=1
+        if [[ $resolved_root == "$source_root" ]]; then
+            target_linked[index]=1
+            kept=$((kept + 1))
+            printf '[%s] keep: skills root %s already resolves to %s\n' "$label" "$configured_root" "$source_root"
+        fi
     elif [[ -e $configured_root || -L $configured_root ]]; then
         warn "[$label] skills path is not a directory: $(normalize_absolute_path "$configured_root")"
         errors=$((errors + 1))
@@ -129,6 +134,8 @@ preflight_destination() {
     local destination=$root/$name
     local source_target
     local destination_target
+
+    (( target_linked[platform_index] )) && return
 
     if (( root_exists )) && [[ -e $destination || -L $destination ]]; then
         if [[ -L $destination && -d $destination ]]; then
@@ -165,6 +172,7 @@ preflight_prune() {
     local target_parent
 
     (( target_exists[platform_index] )) || return
+    (( target_linked[platform_index] )) && return
 
     for entry in "$root"/*; do
         name=${entry##*/}
@@ -270,6 +278,7 @@ source_skill_paths=()
 platform_labels=('Codex' 'Claude Code')
 target_roots=()
 target_exists=()
+target_linked=(0 0)
 target_ready=(0 0)
 create_platforms=()
 create_names=()
@@ -351,7 +360,9 @@ fi
 
 index=0
 while (( index < 2 )); do
-    if (( target_exists[index] )); then
+    if (( target_linked[index] )); then
+        :
+    elif (( target_exists[index] )); then
         target_ready[index]=1
     elif mkdir -p -- "${target_roots[index]}"; then
         target_ready[index]=1

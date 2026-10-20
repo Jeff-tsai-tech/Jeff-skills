@@ -93,22 +93,22 @@ set /a ERRORS=0 >nul
 set /a PLANNED_CREATED=0 >nul
 set /a PLANNED_PRUNED=0 >nul
 
-call :inspect_root "Codex" "%CODEX_SKILLS%" CODEX_EXISTS
-call :inspect_root "Claude Code" "%CLAUDE_SKILLS%" CLAUDE_EXISTS
+call :inspect_root "Codex" "%CODEX_SKILLS%" CODEX_EXISTS CODEX_LINKED
+call :inspect_root "Claude Code" "%CLAUDE_SKILLS%" CLAUDE_EXISTS CLAUDE_LINKED
 if /I "%CODEX_SKILLS%"=="%CLAUDE_SKILLS%" call :same_destination_error
 
 for /f "delims=" %%N in ('dir /b /a:d "%SOURCE_SKILLS%\*" 2^>nul') do call :preflight_skill "%%N"
 
 if not "%PRUNE%"=="1" goto preflight_complete
-if "%CODEX_EXISTS%"=="1" for /f "delims=" %%N in ('dir /b /a:l "%CODEX_SKILLS%\*" 2^>nul') do call :preflight_prune "Codex" "%CODEX_SKILLS%" "%%N"
-if "%CLAUDE_EXISTS%"=="1" for /f "delims=" %%N in ('dir /b /a:l "%CLAUDE_SKILLS%\*" 2^>nul') do call :preflight_prune "Claude Code" "%CLAUDE_SKILLS%" "%%N"
+if "%CODEX_EXISTS%"=="1" if not "%CODEX_LINKED%"=="1" for /f "delims=" %%N in ('dir /b /a:l "%CODEX_SKILLS%\*" 2^>nul') do call :preflight_prune "Codex" "%CODEX_SKILLS%" "%%N"
+if "%CLAUDE_EXISTS%"=="1" if not "%CLAUDE_LINKED%"=="1" for /f "delims=" %%N in ('dir /b /a:l "%CLAUDE_SKILLS%\*" 2^>nul') do call :preflight_prune "Claude Code" "%CLAUDE_SKILLS%" "%%N"
 
 :preflight_complete
 if %ERRORS% GTR 0 goto preflight_failed
 if "%WHAT_IF%"=="1" goto what_if_complete
 
-call :ensure_root "Codex" "%CODEX_SKILLS%" CODEX_READY
-call :ensure_root "Claude Code" "%CLAUDE_SKILLS%" CLAUDE_READY
+call :ensure_root "Codex" "%CODEX_SKILLS%" CODEX_READY "%CODEX_LINKED%"
+call :ensure_root "Claude Code" "%CLAUDE_SKILLS%" CLAUDE_READY "%CLAUDE_LINKED%"
 
 for /f "delims=" %%N in ('dir /b /a:d "%SOURCE_SKILLS%\*" 2^>nul') do call :apply_skill "%%N"
 
@@ -156,12 +156,27 @@ exit /b 0
 set "ROOT_LABEL=%~1"
 set "ROOT_PATH=%~2"
 set "%~3=0"
+set "%~4=0"
 if exist "%ROOT_PATH%\." goto inspect_root_ready
 if exist "%ROOT_PATH%" goto inspect_root_not_directory
 exit /b 0
 
 :inspect_root_ready
 set "%~3=1"
+if /I "%ROOT_PATH%"=="%SOURCE_SKILLS%" goto inspect_root_linked
+for %%P in ("%ROOT_PATH%\..") do set "ROOT_PARENT=%%~fP"
+set "ROOT_NAME="
+for %%P in ("%ROOT_PATH%") do set "ROOT_NAME=%%~nxP"
+if not defined ROOT_NAME exit /b 0
+call :read_managed_link_target "%ROOT_PARENT%" "%ROOT_NAME%"
+if not defined LINK_TARGET exit /b 0
+if /I "%LINK_TARGET%"=="%SOURCE_SKILLS%" goto inspect_root_linked
+exit /b 0
+
+:inspect_root_linked
+set "%~4=1"
+set /a KEPT+=1 >nul
+echo [%ROOT_LABEL%] keep: skills root "%ROOT_PATH%" already resolves to "%SOURCE_SKILLS%"
 exit /b 0
 
 :inspect_root_not_directory
@@ -173,10 +188,10 @@ exit /b 0
 set "NAME=%~1"
 if "%NAME:~0,1%"=="." goto preflight_skill_hidden
 set "SOURCE=%SOURCE_SKILLS%\%NAME%"
-if not exist "%SOURCE%\SKILL.md" goto preflight_skill_no_manifest
-if exist "%SOURCE%\SKILL.md\." goto preflight_skill_no_manifest
-call :preflight_destination "Codex" "%CODEX_SKILLS%" "%CODEX_EXISTS%"
-call :preflight_destination "Claude Code" "%CLAUDE_SKILLS%" "%CLAUDE_EXISTS%"
+call :test_manifest "%SOURCE%"
+if not "%MANIFEST_OK%"=="1" goto preflight_skill_no_manifest
+if not "%CODEX_LINKED%"=="1" call :preflight_destination "Codex" "%CODEX_SKILLS%" "%CODEX_EXISTS%"
+if not "%CLAUDE_LINKED%"=="1" call :preflight_destination "Claude Code" "%CLAUDE_SKILLS%" "%CLAUDE_EXISTS%"
 exit /b 0
 
 :preflight_skill_hidden
@@ -195,7 +210,7 @@ set "DESTINATION_ROOT=%~2"
 set "DESTINATION_ROOT_EXISTS=%~3"
 set "DESTINATION=%DESTINATION_ROOT%\%NAME%"
 set "LINK_TARGET="
-if "%DESTINATION_ROOT_EXISTS%"=="1" for /f "tokens=2 delims=[]" %%T in ('dir /a:l "%DESTINATION_ROOT%\*" 2^>nul ^| findstr /L /C:" %NAME% [" ^| findstr /C:"<JUNCTION>" /C:"<SYMLINKD>"') do set "LINK_TARGET=%%T"
+if "%DESTINATION_ROOT_EXISTS%"=="1" call :read_managed_link_target "%DESTINATION_ROOT%" "%NAME%"
 if defined LINK_TARGET goto preflight_existing_link
 if "%DESTINATION_ROOT_EXISTS%"=="1" if exist "%DESTINATION%\." goto preflight_existing_path
 if "%DESTINATION_ROOT_EXISTS%"=="1" if exist "%DESTINATION%" goto preflight_existing_path
@@ -203,7 +218,6 @@ if "%WHAT_IF%"=="1" goto preflight_would_create
 exit /b 0
 
 :preflight_existing_link
-for %%I in ("%LINK_TARGET%") do set "LINK_TARGET=%%~fI"
 if /I "%LINK_TARGET%"=="%SOURCE%" goto preflight_keep
 >&2 echo warning: [%PLATFORM_LABEL%] existing junction has different target: "%DESTINATION%" points to "%LINK_TARGET%"
 set /a ERRORS+=1 >nul
@@ -229,8 +243,8 @@ set "PLATFORM_LABEL=%~1"
 set "DESTINATION_ROOT=%~2"
 set "NAME=%~3"
 if "%NAME:~0,1%"=="." exit /b 0
-if not exist "%SOURCE_SKILLS%\%NAME%\SKILL.md" goto preflight_prune_candidate
-if exist "%SOURCE_SKILLS%\%NAME%\SKILL.md\." goto preflight_prune_candidate
+call :test_manifest "%SOURCE_SKILLS%\%NAME%"
+if not "%MANIFEST_OK%"=="1" goto preflight_prune_candidate
 exit /b 0
 
 :preflight_prune_candidate
@@ -255,13 +269,26 @@ set "LINK_ROOT=%~1"
 set "LINK_NAME=%~2"
 set "LINK_TARGET="
 for /f "tokens=2 delims=[]" %%T in ('dir /a:l "%LINK_ROOT%\*" 2^>nul ^| findstr /L /C:" %LINK_NAME% [" ^| findstr /C:"<JUNCTION>" /C:"<SYMLINKD>"') do set "LINK_TARGET=%%T"
-if defined LINK_TARGET for %%I in ("%LINK_TARGET%") do set "LINK_TARGET=%%~fI"
+if not defined LINK_TARGET exit /b 0
+rem Junction targets are listed as NT paths such as \??\C:\path.
+if "%LINK_TARGET:~0,4%"=="\??\" set "LINK_TARGET=%LINK_TARGET:~4%"
+for %%I in ("%LINK_TARGET%") do set "LINK_TARGET=%%~fI"
+exit /b 0
+
+:test_manifest
+set "MANIFEST_OK=0"
+set "MANIFEST_ATTR="
+for %%A in ("%~1\SKILL.md") do set "MANIFEST_ATTR=%%~aA"
+if not defined MANIFEST_ATTR exit /b 0
+if /I "%MANIFEST_ATTR:~0,1%"=="d" exit /b 0
+set "MANIFEST_OK=1"
 exit /b 0
 
 :ensure_root
 set "ROOT_LABEL=%~1"
 set "ROOT_PATH=%~2"
 set "%~3=0"
+if "%~4"=="1" exit /b 0
 if exist "%ROOT_PATH%\." goto ensure_root_ready
 mkdir "%ROOT_PATH%" >nul 2>&1
 if errorlevel 1 goto ensure_root_failed
@@ -279,8 +306,8 @@ exit /b 0
 set "NAME=%~1"
 if "%NAME:~0,1%"=="." exit /b 0
 set "SOURCE=%SOURCE_SKILLS%\%NAME%"
-if not exist "%SOURCE%\SKILL.md" exit /b 0
-if exist "%SOURCE%\SKILL.md\." exit /b 0
+call :test_manifest "%SOURCE%"
+if not "%MANIFEST_OK%"=="1" exit /b 0
 call :apply_destination "Codex" "%CODEX_SKILLS%" "%CODEX_READY%"
 call :apply_destination "Claude Code" "%CLAUDE_SKILLS%" "%CLAUDE_READY%"
 exit /b 0
@@ -309,8 +336,8 @@ set "PLATFORM_LABEL=%~1"
 set "DESTINATION_ROOT=%~2"
 set "NAME=%~3"
 if "%NAME:~0,1%"=="." exit /b 0
-if not exist "%SOURCE_SKILLS%\%NAME%\SKILL.md" goto apply_prune_candidate
-if exist "%SOURCE_SKILLS%\%NAME%\SKILL.md\." goto apply_prune_candidate
+call :test_manifest "%SOURCE_SKILLS%\%NAME%"
+if not "%MANIFEST_OK%"=="1" goto apply_prune_candidate
 exit /b 0
 
 :apply_prune_candidate
