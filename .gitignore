@@ -2,6 +2,12 @@
 .skill-lock.json
 .agents/
 
+# Local secrets
+.env
+
+# Skills synced by Claude clients
+skills/synced/
+
 # Editors and IDEs
 .idea/
 .vscode/

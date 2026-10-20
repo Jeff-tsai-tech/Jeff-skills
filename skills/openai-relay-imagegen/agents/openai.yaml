@@ -1,0 +1,3 @@
+interface:
+  display_name: "OpenAI Relay Imagegen"
+  short_description: "缺少内置生图工具时，通过第三方供应商调用 OpenAI 生图"
