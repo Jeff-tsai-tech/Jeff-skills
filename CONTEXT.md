@@ -9,7 +9,7 @@
 _Avoid_: 原版 Skill、主副本
 
 **受支持平台**：
-仓库承诺其 Skill 可用且同步脚本必须覆盖的 Agent 平台；当前包括 Codex 与 Claude Code。
+仓库承诺其 Skill 可用且同步脚本必须覆盖的 Agent 平台；当前包括 Codex、Claude Code 与 Antigravity。
 _Avoid_: 工具、客户端
 
 **同步**：

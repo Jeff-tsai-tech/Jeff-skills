@@ -5,6 +5,7 @@ for %%I in ("%~dp0..\..") do set "PROJECT_ROOT=%%~fI"
 set "SOURCE_SKILLS=%PROJECT_ROOT%\skills"
 set "CODEX_SKILLS=%USERPROFILE%\.codex\skills"
 set "CLAUDE_SKILLS=%USERPROFILE%\.claude\skills"
+set "ANTIGRAVITY_MANIFEST=%USERPROFILE%\.gemini\config\skills.json"
 set "PRUNE=0"
 set "WHAT_IF=0"
 
@@ -16,6 +17,8 @@ if /I "%~1"=="-CodexSkills" goto set_codex_destination
 if /I "%~1"=="--codex-skills" goto set_codex_destination
 if /I "%~1"=="-ClaudeSkills" goto set_claude_destination
 if /I "%~1"=="--claude-skills" goto set_claude_destination
+if /I "%~1"=="-AntigravityManifest" goto set_antigravity_manifest
+if /I "%~1"=="--antigravity-manifest" goto set_antigravity_manifest
 if /I "%~1"=="-Prune" goto enable_prune
 if /I "%~1"=="--prune" goto enable_prune
 if /I "%~1"=="-WhatIf" goto enable_what_if
@@ -48,6 +51,13 @@ shift
 shift
 goto parse_args
 
+:set_antigravity_manifest
+if "%~2"=="" goto argument_missing
+set "ANTIGRAVITY_MANIFEST=%~2"
+shift
+shift
+goto parse_args
+
 :argument_missing
 >&2 echo error: %~1 requires a path
 exit /b 2
@@ -65,25 +75,31 @@ goto parse_args
 :show_help
 echo Usage: sync-skills.bat [options]
 echo.
-echo Create Codex and Claude Code skill junctions from this repository's skills directory.
+echo Create Codex and Claude Code skill junctions and maintain the Antigravity skills manifest from this repository's skills directory.
 echo.
 echo Options:
-echo   -SourceSkills PATH  Override the project skills source directory
-echo   -CodexSkills PATH   Set the Codex destination directory
-echo   -ClaudeSkills PATH  Set the Claude Code destination directory
-echo   -Prune              Remove stale junctions managed by this source directory
-echo   -WhatIf             Show planned changes without applying them
-echo   -Help, --help, /?   Show this help
+echo   -SourceSkills PATH         Override the project skills source directory
+echo   -CodexSkills PATH          Set the Codex destination directory
+echo   -ClaudeSkills PATH         Set the Claude Code destination directory
+echo   -AntigravityManifest PATH  Set the Antigravity skills.json manifest path
+echo   -Prune                     Remove stale junctions managed by this source directory
+echo   -WhatIf                    Show planned changes without applying them
+echo   -Help, --help, /?          Show this help
 exit /b 0
 
 :args_done
 if not defined SOURCE_SKILLS goto source_not_defined
 if not defined CODEX_SKILLS goto codex_destination_not_defined
 if not defined CLAUDE_SKILLS goto claude_destination_not_defined
+if not defined ANTIGRAVITY_MANIFEST goto antigravity_manifest_not_defined
 for %%I in ("%SOURCE_SKILLS%") do set "SOURCE_SKILLS=%%~fI"
 for %%I in ("%CODEX_SKILLS%") do set "CODEX_SKILLS=%%~fI"
 for %%I in ("%CLAUDE_SKILLS%") do set "CLAUDE_SKILLS=%%~fI"
+for %%I in ("%ANTIGRAVITY_MANIFEST%") do set "ANTIGRAVITY_MANIFEST=%%~fI"
 if not exist "%SOURCE_SKILLS%\." goto source_not_found
+
+set "ANTIGRAVITY_SOURCE_JSON=%SOURCE_SKILLS:\=/%"
+set "ANTIGRAVITY_NEEDS_CREATE=0"
 
 set /a CREATED=0 >nul
 set /a KEPT=0 >nul
@@ -95,7 +111,8 @@ set /a PLANNED_PRUNED=0 >nul
 
 call :inspect_root "Codex" "%CODEX_SKILLS%" CODEX_EXISTS CODEX_LINKED
 call :inspect_root "Claude Code" "%CLAUDE_SKILLS%" CLAUDE_EXISTS CLAUDE_LINKED
-if /I "%CODEX_SKILLS%"=="%CLAUDE_SKILLS%" call :same_destination_error
+if /I "%CODEX_SKILLS%"=="%CLAUDE_SKILLS%" call :same_destination_error "Codex" "Claude Code"
+call :inspect_antigravity_manifest
 
 for /f "delims=" %%N in ('dir /b /a:d "%SOURCE_SKILLS%\*" 2^>nul') do call :preflight_skill "%%N"
 
@@ -109,6 +126,7 @@ if "%WHAT_IF%"=="1" goto what_if_complete
 
 call :ensure_root "Codex" "%CODEX_SKILLS%" CODEX_READY "%CODEX_LINKED%"
 call :ensure_root "Claude Code" "%CLAUDE_SKILLS%" CLAUDE_READY "%CLAUDE_LINKED%"
+call :apply_antigravity_manifest
 
 for /f "delims=" %%N in ('dir /b /a:d "%SOURCE_SKILLS%\*" 2^>nul') do call :apply_skill "%%N"
 
@@ -143,12 +161,16 @@ exit /b 1
 >&2 echo error: Claude Code skills path is not defined
 exit /b 1
 
+:antigravity_manifest_not_defined
+>&2 echo error: Antigravity skills manifest path is not defined
+exit /b 1
+
 :source_not_found
 >&2 echo error: source skills directory does not exist: "%SOURCE_SKILLS%"
 exit /b 1
 
 :same_destination_error
->&2 echo warning: Codex and Claude Code destinations must be different directories
+>&2 echo warning: %~1 and %~2 destinations must be different directories
 set /a ERRORS+=1 >nul
 exit /b 0
 
@@ -181,6 +203,102 @@ exit /b 0
 
 :inspect_root_not_directory
 >&2 echo warning: [%ROOT_LABEL%] skills path is not a directory: "%ROOT_PATH%"
+set /a ERRORS+=1 >nul
+exit /b 0
+
+:inspect_antigravity_manifest
+set "ANTIGRAVITY_ATTR="
+for %%A in ("%ANTIGRAVITY_MANIFEST%") do set "ANTIGRAVITY_ATTR=%%~aA"
+if defined ANTIGRAVITY_ATTR if /I "%ANTIGRAVITY_ATTR:~0,1%"=="d" goto inspect_antigravity_is_directory
+if not exist "%ANTIGRAVITY_MANIFEST%" goto inspect_antigravity_missing
+set "MANIFEST_LINE_COUNT="
+for /f %%C in ('find /c /v "" ^< "%ANTIGRAVITY_MANIFEST%" 2^>nul') do set "MANIFEST_LINE_COUNT=%%C"
+if not "%MANIFEST_LINE_COUNT%"=="7" goto inspect_antigravity_conflict
+set "EXPECTED_LINE_1={"
+set "EXPECTED_LINE_2=  _Q_entries_Q_: ["
+set "EXPECTED_LINE_3=    {"
+set "EXPECTED_LINE_4=      _Q_path_Q_: _Q_%ANTIGRAVITY_SOURCE_JSON%_Q_"
+set "EXPECTED_LINE_5=    }"
+set "EXPECTED_LINE_6=  ]"
+set "EXPECTED_LINE_7=}"
+set /a MANIFEST_LINE_INDEX=0 >nul
+set "MANIFEST_MATCH=1"
+for /f "usebackq delims=" %%L in ("%ANTIGRAVITY_MANIFEST%") do call :compare_manifest_line "%%L"
+if not "%MANIFEST_LINE_INDEX%"=="7" set "MANIFEST_MATCH=0"
+if not "%MANIFEST_MATCH%"=="1" goto inspect_antigravity_conflict
+set /a KEPT+=1 >nul
+echo [Antigravity] keep: skills manifest "%ANTIGRAVITY_MANIFEST%" already points to "%SOURCE_SKILLS%"
+exit /b 0
+
+:compare_manifest_line
+set /a MANIFEST_LINE_INDEX+=1 >nul
+if not "%MANIFEST_MATCH%"=="1" exit /b 0
+set "ACTUAL_LINE=%~1"
+setlocal EnableDelayedExpansion
+set "ACTUAL_KEY=!ACTUAL_LINE:"=_Q_!"
+set "EXPECTED_KEY="
+if "!MANIFEST_LINE_INDEX!"=="1" set "EXPECTED_KEY=!EXPECTED_LINE_1!"
+if "!MANIFEST_LINE_INDEX!"=="2" set "EXPECTED_KEY=!EXPECTED_LINE_2!"
+if "!MANIFEST_LINE_INDEX!"=="3" set "EXPECTED_KEY=!EXPECTED_LINE_3!"
+if "!MANIFEST_LINE_INDEX!"=="4" set "EXPECTED_KEY=!EXPECTED_LINE_4!"
+if "!MANIFEST_LINE_INDEX!"=="5" set "EXPECTED_KEY=!EXPECTED_LINE_5!"
+if "!MANIFEST_LINE_INDEX!"=="6" set "EXPECTED_KEY=!EXPECTED_LINE_6!"
+if "!MANIFEST_LINE_INDEX!"=="7" set "EXPECTED_KEY=!EXPECTED_LINE_7!"
+if not defined EXPECTED_KEY (
+    endlocal
+    set "MANIFEST_MATCH=0"
+    exit /b 0
+)
+if not "!ACTUAL_KEY!"=="!EXPECTED_KEY!" (
+    endlocal
+    set "MANIFEST_MATCH=0"
+    exit /b 0
+)
+endlocal
+exit /b 0
+
+:inspect_antigravity_is_directory
+>&2 echo warning: [Antigravity] manifest path is a directory: "%ANTIGRAVITY_MANIFEST%"
+set /a ERRORS+=1 >nul
+exit /b 0
+
+:inspect_antigravity_conflict
+>&2 echo warning: [Antigravity] existing manifest has different content: "%ANTIGRAVITY_MANIFEST%"
+set /a ERRORS+=1 >nul
+exit /b 0
+
+:inspect_antigravity_missing
+if "%WHAT_IF%"=="1" goto inspect_antigravity_would_create
+set "ANTIGRAVITY_NEEDS_CREATE=1"
+exit /b 0
+
+:inspect_antigravity_would_create
+set /a PLANNED_CREATED+=1 >nul
+echo [Antigravity] would create: "%ANTIGRAVITY_MANIFEST%" pointing to "%SOURCE_SKILLS%"
+exit /b 0
+
+:apply_antigravity_manifest
+if not "%ANTIGRAVITY_NEEDS_CREATE%"=="1" exit /b 0
+for %%P in ("%ANTIGRAVITY_MANIFEST%") do set "ANTIGRAVITY_PARENT=%%~dpP"
+if "%ANTIGRAVITY_PARENT:~-1%"=="\" set "ANTIGRAVITY_PARENT=%ANTIGRAVITY_PARENT:~0,-1%"
+if not exist "%ANTIGRAVITY_PARENT%\." (
+    mkdir "%ANTIGRAVITY_PARENT%" >nul 2>&1
+    if errorlevel 1 goto apply_antigravity_failed
+)
+>"%ANTIGRAVITY_MANIFEST%" echo {
+>>"%ANTIGRAVITY_MANIFEST%" echo   "entries": [
+>>"%ANTIGRAVITY_MANIFEST%" echo     {
+>>"%ANTIGRAVITY_MANIFEST%" echo       "path": "%ANTIGRAVITY_SOURCE_JSON%"
+>>"%ANTIGRAVITY_MANIFEST%" echo     }
+>>"%ANTIGRAVITY_MANIFEST%" echo   ]
+>>"%ANTIGRAVITY_MANIFEST%" echo }
+if errorlevel 1 goto apply_antigravity_failed
+set /a CREATED+=1 >nul
+echo [Antigravity] create: skills manifest "%ANTIGRAVITY_MANIFEST%"
+exit /b 0
+
+:apply_antigravity_failed
+>&2 echo warning: [Antigravity] failed to write skills manifest: "%ANTIGRAVITY_MANIFEST%"
 set /a ERRORS+=1 >nul
 exit /b 0
 

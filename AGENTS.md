@@ -8,8 +8,8 @@
 
 ## 仓库目标
 
-- 维护可在 Codex 与 Claude Code 中通用的 Agent Skills。
-- 将 `skills/` 作为唯一的 Skill 源目录，通过 `scripts/` 中的同步脚本同时同步到 Codex 与 Claude Code 的个人 Skill 目录。
+- 维护可在 Codex、Claude Code 与 Antigravity 中通用的 Agent Skills。
+- 将 `skills/` 作为唯一的 Skill 源目录，通过 `scripts/` 中的同步脚本同时同步到 Codex、Claude Code 与 Antigravity 的个人 Skill 配置。
 - 不提交本机状态、缓存、日志、临时文件、依赖目录或临时产物；明确属于 Skill、运行时必需且需要版本管理的 Skill 资产除外。
 
 ## 自有 Skill 目录约定
@@ -20,7 +20,7 @@
 - `SKILL.md` 保持简洁，正文使用明确的命令式说明；复杂资料放入 `references/`，可复用脚本放入 `scripts/`，输出资源放入 `assets/`。
 - 需要创建或更新 Codex 界面元数据时，将其放在 `agents/openai.yaml`，并使用官方 `skill-creator` 生成器；`display_name`、`short_description` 和 `default_prompt` 必须与 `SKILL.md` 一致，不要手写不受支持的字段。
 - 通用 `SKILL.md` 不依赖只在单一平台生效的 frontmatter 字段或参数占位符。
-- 不强制添加调用示例；仅当正文确实需要展示调用方式时，才同时给出 Codex 的 `$skill-name` 和 Claude Code 的 `/skill-name` 形式。
+- 不强制添加调用示例；仅当正文确实需要展示调用方式时，才同时给出 Codex 的 `$skill-name` 和 Claude Code / Antigravity 的 `/skill-name` 形式。
 
 ## Skill 修改授权
 
@@ -33,9 +33,9 @@
 
 ## 同步脚本契约
 
-- 每个同步批次必须同时覆盖 Codex 与 Claude Code，不提供单平台同步模式；两个平台的目标目录允许分别覆盖。
-- 默认个人 Skill 目录分别为 Codex 的 `~/.codex/skills` 和 Claude Code 的 `~/.claude/skills`；Windows 使用对应的 `%USERPROFILE%` 路径。
-- 修改任何目标前，先完整预检两个平台。任一计划位置存在冲突时，整个同步批次必须零修改退出。
+- 每个同步批次必须同时覆盖 Codex、Claude Code 与 Antigravity，不提供单平台同步模式；各平台的目标路径允许分别覆盖。
+- 默认配置目标分别为 Codex 的 `~/.codex/skills`（目录链接 / Junction）、Claude Code 的 `~/.claude/skills`（目录链接 / Junction）与 Antigravity 的 `~/.gemini/config/skills.json`（全局发现清单，直接指向源 `skills/` 目录）；Windows 使用对应的 `%USERPROFILE%` 路径。
+- 修改任何目标前，先完整预检全部受支持平台。任一计划位置存在冲突（包括 Antigravity 清单已存在且内容与预期不一致）时，整个同步批次必须零修改退出。
 - 目标根目录不存在不属于冲突；仅在完整预检成功后创建缺失目录。
 - 非当前仓库托管的入口如果占用待同步名称，视为预检冲突；与计划变更无关时保留并报告，不阻断同步。
 - 同步脚本只负责建立和维护入口，不校验 Skill 内容。

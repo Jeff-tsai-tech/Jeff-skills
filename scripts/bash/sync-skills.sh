@@ -6,15 +6,16 @@ usage() {
     cat <<'EOF'
 Usage: sync-skills.sh [options]
 
-Create Codex and Claude Code skill links from this repository's skills directory.
+Create Codex and Claude Code skill links and maintain the Antigravity skills manifest from this repository's skills directory.
 
 Options:
-  --source-skills PATH  Source directory (default: <project>/skills)
-  --codex-skills PATH   Codex destination (default: ~/.codex/skills)
-  --claude-skills PATH  Claude Code destination (default: ~/.claude/skills)
-  --prune               Remove stale links managed by this source directory
-  --what-if             Show planned changes without applying them
-  -h, --help            Show this help
+  --source-skills PATH         Source directory (default: <project>/skills)
+  --codex-skills PATH          Codex destination (default: ~/.codex/skills)
+  --claude-skills PATH         Claude Code destination (default: ~/.claude/skills)
+  --antigravity-manifest PATH  Antigravity skills.json manifest (default: ~/.gemini/config/skills.json)
+  --prune                      Remove stale links managed by this source directory
+  --what-if                    Show planned changes without applying them
+  -h, --help                   Show this help
 EOF
 }
 
@@ -198,6 +199,51 @@ preflight_prune() {
     done
 }
 
+escape_json_string() {
+    local value=$1
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    printf '%s' "$value"
+}
+
+preflight_antigravity_manifest() {
+    local actual_manifest
+
+    if [[ -d $antigravity_manifest ]]; then
+        warn "[Antigravity] manifest path is a directory: $antigravity_manifest"
+        errors=$((errors + 1))
+        return
+    fi
+
+    if [[ -e $antigravity_manifest || -L $antigravity_manifest ]]; then
+        if [[ ! -f $antigravity_manifest ]]; then
+            warn "[Antigravity] manifest path is not a regular file: $antigravity_manifest"
+            errors=$((errors + 1))
+            return
+        fi
+
+        actual_manifest=$(cat -- "$antigravity_manifest" 2>/dev/null && printf x) || {
+            warn "[Antigravity] cannot read existing manifest: $antigravity_manifest"
+            errors=$((errors + 1))
+            return
+        }
+        actual_manifest=${actual_manifest%x}
+        actual_manifest=${actual_manifest//$'\r'/}
+        actual_manifest=${actual_manifest%$'\n'}
+
+        if [[ $actual_manifest == "$expected_antigravity_manifest" ]]; then
+            kept=$((kept + 1))
+            printf '[Antigravity] keep: skills manifest %s already points to %s\n' "$antigravity_manifest" "$source_root"
+        else
+            warn "[Antigravity] existing manifest has different content: $antigravity_manifest"
+            errors=$((errors + 1))
+        fi
+        return
+    fi
+
+    antigravity_needs_create=1
+}
+
 script_dir=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || die 'Cannot resolve script directory'
 project_root=$(cd -P -- "$script_dir/../.." && pwd) || die 'Cannot resolve project root'
 
@@ -206,6 +252,7 @@ project_root=$(cd -P -- "$script_dir/../.." && pwd) || die 'Cannot resolve proje
 source_skills=$project_root/skills
 codex_skills=$HOME/.codex/skills
 claude_skills=$HOME/.claude/skills
+antigravity_manifest=$HOME/.gemini/config/skills.json
 prune=0
 what_if=0
 
@@ -238,6 +285,15 @@ while (( $# > 0 )); do
             claude_skills=${1#*=}
             shift
             ;;
+        --antigravity-manifest)
+            (( $# >= 2 )) || die '--antigravity-manifest requires a path'
+            antigravity_manifest=$2
+            shift 2
+            ;;
+        --antigravity-manifest=*)
+            antigravity_manifest=${1#*=}
+            shift
+            ;;
         --prune)
             prune=1
             shift
@@ -263,6 +319,7 @@ done
 [[ -n $source_skills ]] || die '--source-skills cannot be empty'
 [[ -n $codex_skills ]] || die '--codex-skills cannot be empty'
 [[ -n $claude_skills ]] || die '--claude-skills cannot be empty'
+[[ -n $antigravity_manifest ]] || die '--antigravity-manifest cannot be empty'
 [[ -d $source_skills ]] || die "Source skills directory does not exist: $(normalize_absolute_path "$source_skills")"
 
 source_root=$(cd -P -- "$source_skills" && pwd) || die "Cannot resolve source directory: $source_skills"
@@ -276,6 +333,7 @@ source_skill_count=0
 source_skill_names=()
 source_skill_paths=()
 platform_labels=('Codex' 'Claude Code')
+platform_count=${#platform_labels[@]}
 target_roots=()
 target_exists=()
 target_linked=(0 0)
@@ -287,14 +345,20 @@ create_destinations=()
 prune_platforms=()
 prune_names=()
 prune_entries=()
+antigravity_manifest_abs=$(normalize_absolute_path "$antigravity_manifest")
+antigravity_needs_create=0
+escaped_source_root=$(escape_json_string "$source_root")
+expected_antigravity_manifest=$(printf '{\n  "entries": [\n    {\n      "path": "%s"\n    }\n  ]\n}' "$escaped_source_root")
 
 inspect_target_root 0 "$codex_skills"
 inspect_target_root 1 "$claude_skills"
 
-if [[ ${target_roots[0]} == "${target_roots[1]}" ]]; then
+if ! (( target_linked[0] && target_linked[1] )) && [[ ${target_roots[0]} == "${target_roots[1]}" ]]; then
     warn 'Codex and Claude Code destinations must be different directories'
     errors=$((errors + 1))
 fi
+
+preflight_antigravity_manifest
 
 shopt -s dotglob nullglob nocasematch
 for source in "$source_root"/*; do
@@ -320,14 +384,20 @@ done
 
 index=0
 while (( index < source_skill_count )); do
-    preflight_destination 0 "$index"
-    preflight_destination 1 "$index"
+    platform_index=0
+    while (( platform_index < platform_count )); do
+        preflight_destination "$platform_index" "$index"
+        platform_index=$((platform_index + 1))
+    done
     index=$((index + 1))
 done
 
 if (( prune )); then
-    preflight_prune 0
-    preflight_prune 1
+    platform_index=0
+    while (( platform_index < platform_count )); do
+        preflight_prune "$platform_index"
+        platform_index=$((platform_index + 1))
+    done
 fi
 
 if (( errors > 0 )); then
@@ -336,6 +406,14 @@ if (( errors > 0 )); then
 fi
 
 if (( what_if )); then
+    planned_created=${#create_names[@]}
+    if (( antigravity_needs_create )); then
+        printf '[Antigravity] would create: %s pointing to %s\n' \
+            "$antigravity_manifest_abs" \
+            "$source_root"
+        planned_created=$((planned_created + 1))
+    fi
+
     index=0
     while (( index < ${#create_names[@]} )); do
         printf '[%s] would create: %s -> %s\n' \
@@ -354,12 +432,22 @@ if (( what_if )); then
     done
 
     printf 'Done. created=%d kept=%d pruned=%d skipped=%d errors=0\n' \
-        "${#create_names[@]}" "$kept" "${#prune_names[@]}" "$skipped"
+        "$planned_created" "$kept" "${#prune_names[@]}" "$skipped"
     exit 0
 fi
 
+if (( antigravity_needs_create )); then
+    if mkdir -p -- "$(dirname -- "$antigravity_manifest")" && printf '%s\n' "$expected_antigravity_manifest" > "$antigravity_manifest"; then
+        created=$((created + 1))
+        printf '[Antigravity] create: skills manifest %s\n' "$antigravity_manifest_abs"
+    else
+        warn "[Antigravity] failed to write skills manifest: $antigravity_manifest_abs"
+        errors=$((errors + 1))
+    fi
+fi
+
 index=0
-while (( index < 2 )); do
+while (( index < platform_count )); do
     if (( target_linked[index] )); then
         :
     elif (( target_exists[index] )); then
