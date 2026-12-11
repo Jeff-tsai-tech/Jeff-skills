@@ -1881,7 +1881,7 @@ def build_viewer(out_dir, html_path=None, title=None):
     out_html = html_path or os.path.join(out_dir, 'index.html')
     with open(rig_path, 'r', encoding='utf-8') as f:
         rig_data = json.load(f)
-    page_title = title or rig_data.get('modelName', 'Live2D 商业拆图')
+    page_title = title or rig_data.get('modelName', '角色立绘商业拆图')
     rig_json_str = json.dumps(rig_data, ensure_ascii=False)
     html_out = (
         HTML_TEMPLATE

@@ -1,5 +1,5 @@
 """
-Single-pass commercial Live2D layer extraction, sub-pixel alignment,
+Single-pass commercial character layer extraction, sub-pixel alignment,
 original-pixel cut + screened harmonic Poisson reconstruction,
 Porter-Duff translucent/fringe solving, and pixel-leak QA engine.
 """
@@ -21,11 +21,11 @@ def load_rgb(path):
     return np.array(Image.open(path).convert('RGB'), dtype=np.float32)
 
 
-def load_native_original(orig_path, trim_border_px=6):
+def load_native_original(orig_path, trim_border_px=6, strip_edge_specks=True):
     """
     Load the native original RGBA illustration without resizing or color drift.
     Detects and zeroes 1-2px opaque artifact strips touching the very outer canvas border
-    ONLY in the returned `orig_alpha_clean` guidance mask (original RGBA stays untouched).
+    and small detached border specks ONLY in `orig_alpha_clean` (original RGBA stays untouched).
     """
     im = Image.open(orig_path).convert('RGBA')
     w, h = im.size
@@ -38,7 +38,243 @@ def load_native_original(orig_path, trim_border_px=6):
         gap_row = alpha[h - trim_border_px - 8 : h - trim_border_px, :]
         if gap_row.max() < 10.0 and alpha[h - trim_border_px :, :].max() > 10.0:
             alpha_clean[h - trim_border_px :, :] = 0.0
+    if strip_edge_specks and w > 120 and h > 120:
+        # Zero small disconnected matte specks touching the outer 40px frame
+        fg = alpha_clean > 10.0
+        lbl, n_cc = ndimage.label(fg)
+        if n_cc > 1:
+            sizes = ndimage.sum(fg, lbl, range(1, n_cc + 1))
+            main_idx = int(np.argmax(sizes)) + 1
+            for ci, sl in enumerate(ndimage.find_objects(lbl), 1):
+                if sl is None or ci == main_idx:
+                    continue
+                if sizes[ci - 1] >= 1200:
+                    continue
+                ys_s, xs_s = sl
+                if ys_s.start < 40 or ys_s.stop > h - 40 or xs_s.start < 40 or xs_s.stop > w - 40:
+                    sub = (lbl[ys_s, xs_s] == ci)
+                    alpha_clean[ys_s, xs_s][sub] = 0.0
     return w, h, rgba, rgb, alpha, alpha_clean
+
+
+def inpaint_nearest_rgb(rgb_roi, mask_hole, mask_valid, feather_sigma=1.5):
+    """Fill `mask_hole` RGB smoothly from nearest `mask_valid` pixels via Euclidean distance transform."""
+    out = rgb_roi.copy()
+    if not np.any(mask_hole) or not np.any(mask_valid):
+        return out
+    _, indices = ndimage.distance_transform_edt(~mask_valid, return_indices=True)
+    filled = rgb_roi[indices[0], indices[1]]
+    if feather_sigma > 0:
+        for c in range(3):
+            filled[..., c] = ndimage.gaussian_filter(filled[..., c], sigma=feather_sigma)
+    out[mask_hole] = filled[mask_hole]
+    return out
+
+
+def split_anime_eye(crop_2k, eye_box_2k, side='R'):
+    """
+    Split a single eye ROI inside a 2K face closeup into 7 rig-ready eye layers:
+      sclera, iris, highlight_sub, highlight_main, lashes_lower, lashes_upper, crease.
+    Uses hue-accurate golden/iris vs coral/red eyeshadow vs white sclera separation.
+    """
+    x0, y0, x1, y1 = eye_box_2k
+    roi = crop_2k[y0:y1, x0:x1].copy()
+    rh, rw = roi.shape[:2]
+    rgb = roi[..., :3]
+    alpha = roi[..., 3]
+    fg = alpha > 22.0
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    sat = rgb.max(axis=-1) - rgb.min(axis=-1)
+
+    # 1) Detached crease above upper lashes + vertical-ridge fallback when eyeshadow bridges them
+    lbl, n_cc = ndimage.label(fg)
+    crease_m = np.zeros((rh, rw), dtype=bool)
+    if n_cc > 1:
+        sizes = ndimage.sum(fg, lbl, range(1, n_cc + 1))
+        main_idx = int(np.argmax(sizes)) + 1
+        main_ys = np.where(lbl == main_idx)[0]
+        main_top = int(np.percentile(main_ys, 15))
+        for ci in range(1, n_cc + 1):
+            if ci == main_idx:
+                continue
+            ys_c, xs_c = np.where(lbl == ci)
+            if len(ys_c) >= 15 and ys_c.mean() < main_top + 18 and (xs_c.max() - xs_c.min()) > (ys_c.max() - ys_c.min()) * 1.4:
+                crease_m |= (lbl == ci)
+    if np.sum(crease_m) < 20:
+        dark_lash_cc = (alpha > 80) & (lum < 70.0)
+        for x_col in range(rw):
+            ys_col = np.where(dark_lash_cc[:, x_col])[0]
+            if len(ys_col):
+                top_lash = int(ys_col.min())
+                y_lo = max(0, top_lash - 38)
+                y_hi = max(0, top_lash - 5)
+                if y_hi > y_lo:
+                    m_cr = (alpha[y_lo:y_hi, x_col] > 40) & (lum[y_lo:y_hi, x_col] < 155.0)
+                    if np.any(m_cr):
+                        cy = y_lo + int(np.where(m_cr)[0].mean())
+                        if cy + 2 < top_lash and lum[cy + 2:top_lash, x_col].max() > lum[cy, x_col] + 12.0:
+                            crease_m[y_lo:y_hi, x_col] = m_cr
+
+    rem = fg & (~crease_m)
+    yy, xx = np.ogrid[:rh, :rw]
+
+    # 2) Hue-accurate classification (excludes violet upper-iris shadow from coral eyeshadow)
+    rb_diff = np.maximum(r - b, 1.0)
+    hue_ratio = (g - b) / rb_diff
+    esh = rem & (r > 125.0) & ((r - g) > 30.0) & (g > b - 4.0) & (hue_ratio < 0.36)
+    very_dark_lash = rem & (lum < 60.0)
+
+    eb_raw = rem & (~esh) & (~very_dark_lash)
+    lbl_eb, neb = ndimage.label(eb_raw)
+    if neb > 0:
+        sz_eb = ndimage.sum(eb_raw, lbl_eb, range(1, neb + 1))
+        eb_main = (lbl_eb == (int(np.argmax(sz_eb)) + 1))
+    else:
+        eb_main = eb_raw
+
+    gold_raw = eb_main & (r > 120.0) & (g > 80.0) & ((g - b) > 28.0) & ((r - b) > 50.0) & (hue_ratio > 0.36)
+    lbl_g, ng = ndimage.label(gold_raw)
+    if ng > 0:
+        gsizes = ndimage.sum(gold_raw, lbl_g, range(1, ng + 1))
+        gold = (lbl_g == (int(np.argmax(gsizes)) + 1))
+    else:
+        gold = gold_raw
+
+    if np.sum(gold) > 30:
+        ay, ax = np.where(gold)
+        icx, icy = float(np.median(ax)), float(np.median(ay))
+        rx_ir = max(24.0, float(np.percentile(np.abs(ax - icx), 95)) * 1.12)
+        ry_ir = max(24.0, float(np.percentile(np.abs(ay - icy), 95)) * 1.25)
+    else:
+        icx, icy, rx_ir, ry_ir = rw * 0.5, rh * 0.55, rw * 0.22, rh * 0.22
+
+    icy_full = icy - ry_ir * 0.22
+    in_iris_ell = (((xx - icx) / max(rx_ir, 10.0)) ** 2 + ((yy - icy_full) / max(ry_ir * 1.18, 10.0)) ** 2) <= 1.0
+    in_iris_inner = (((xx - icx) / max(rx_ir * 0.86, 8.0)) ** 2 + ((yy - icy_full) / max(ry_ir * 0.95, 8.0)) ** 2) <= 1.0
+
+    scl_cand = eb_main & (~gold) & (~in_iris_inner) & (((sat < 44.0) & (lum > 175.0)) | ((~in_iris_ell) & (lum > 158.0)))
+    lbl_sc, nsc = ndimage.label(scl_cand)
+    sclera_core = np.zeros((rh, rw), dtype=bool)
+    if nsc > 0:
+        sc_sizes = ndimage.sum(scl_cand, lbl_sc, range(1, nsc + 1))
+        for idx_s, sz_s in enumerate(sc_sizes, 1):
+            if sz_s >= 45:
+                sclera_core |= (lbl_sc == idx_s)
+
+    # 3) Specular catchlights strictly inside iris ellipse
+    iris_zone_er = ndimage.binary_erosion(in_iris_ell | ndimage.binary_closing(gold, iterations=4), iterations=2)
+    hi_cand = rem & iris_zone_er & (lum > 202.0) & ((sat < 68.0) | (lum > 230.0)) & (~sclera_core)
+    lbl_h, nh = ndimage.label(hi_cand)
+    hl_main_m = np.zeros((rh, rw), dtype=bool)
+    hl_sub_m = np.zeros((rh, rw), dtype=bool)
+    if nh > 0:
+        hsizes = [(int((lbl_h == i).sum()), i) for i in range(1, nh + 1)]
+        hsizes.sort(reverse=True)
+        hl_main_m = (lbl_h == hsizes[0][1])
+        for sz, i in hsizes[1:]:
+            if sz >= 12:
+                hl_sub_m |= (lbl_h == i)
+
+    # 4) Outer lash+eyeshadow arch & Iris mask
+    lash_esh = very_dark_lash | esh
+    lbl_dl, ndl = ndimage.label(lash_esh)
+    outer_lash_arch = (lbl_dl == (int(np.argmax(ndimage.sum(lash_esh, lbl_dl, range(1, ndl + 1)))) + 1)) if ndl > 0 else lash_esh
+
+    iris_seed = (rem & in_iris_ell & (~outer_lash_arch) & (~sclera_core)) | gold | hl_main_m | hl_sub_m
+    iris_m = ndimage.binary_fill_holes(iris_seed) & in_iris_ell & (~sclera_core)
+    iris_m &= ~(outer_lash_arch & (yy < icy_full - ry_ir * 0.45))
+
+    iris_valid = iris_m & (~hl_main_m) & (~hl_sub_m) & (~very_dark_lash)
+    if np.sum(iris_valid) < 20:
+        iris_valid = iris_m & (~hl_main_m) & (~hl_sub_m)
+    iris_rgb = inpaint_nearest_rgb(rgb, hl_main_m | hl_sub_m, iris_valid, feather_sigma=1.2)
+    iris_alpha = ndimage.gaussian_filter(np.where(iris_m, np.maximum(alpha, 240.0), 0.0), sigma=0.5)
+    iris_rgba = np.dstack([iris_rgb, iris_alpha])
+
+    # 5) Eyeball interior & Sclera Stencil
+    eyeball_interior = ndimage.binary_fill_holes(sclera_core | iris_m)
+    sclera_m = (ndimage.binary_dilation(eyeball_interior, iterations=2) & (~esh) & (~very_dark_lash) & ndimage.binary_dilation(rem, iterations=2)) | eyeball_interior
+    sclera_valid = sclera_core & (~iris_m) & (lum > 195.0) & (sat < 35.0)
+    if np.sum(sclera_valid) < 20:
+        sclera_valid = sclera_core & (~iris_m) & (lum > 180.0) & (sat < 42.0)
+    if np.sum(sclera_valid) < 20:
+        sclera_valid = sclera_core & (~iris_m)
+    sclera_rgb = inpaint_nearest_rgb(rgb, sclera_m & (~sclera_valid), sclera_valid, feather_sigma=2.5)
+    sclera_alpha = ndimage.gaussian_filter(np.where(sclera_m, 255.0, 0.0), sigma=0.6)
+    sclera_rgba = np.dstack([sclera_rgb, sclera_alpha])
+
+    # 6) Upper & Lower lashes
+    ey_ys = np.where(eyeball_interior)[0]
+    ey_mid_y = float(np.percentile(ey_ys, 65)) if len(ey_ys) > 20 else rh * 0.65
+    outside_eyeball = rem & (~eyeball_interior)
+    upper_dil = ndimage.binary_dilation(outside_eyeball & (yy < ey_mid_y), iterations=2)
+    lash_lower_m = outside_eyeball & (yy >= ey_mid_y) & (~upper_dil)
+    lash_lower_m &= (xx > rw * 0.18) if side == 'R' else (xx < rw * 0.82)
+    lash_upper_m = (outside_eyeball & (~lash_lower_m)) & (~sclera_core)
+
+    def pack(mask_bool, src_rgba=None):
+        full = np.zeros_like(crop_2k)
+        sub = np.zeros_like(roi)
+        if src_rgba is not None:
+            sub = src_rgba.copy()
+            sub[..., 3] *= np.clip(ndimage.gaussian_filter(mask_bool.astype(np.float32), sigma=0.4) * 1.15, 0.0, 1.0)
+        else:
+            sub[mask_bool] = roi[mask_bool]
+        full[y0:y1, x0:x1] = sub
+        return full
+
+    return {
+        f'eye_{side}_sclera': pack(sclera_m, sclera_rgba),
+        f'eye_{side}_iris': pack(iris_m, iris_rgba),
+        f'eye_{side}_highlight_sub': pack(hl_sub_m),
+        f'eye_{side}_highlight_main': pack(hl_main_m),
+        f'eye_{side}_lashes_lower': pack(lash_lower_m),
+        f'eye_{side}_lashes_upper': pack(lash_upper_m),
+        f'eye_{side}_crease': pack(crease_m),
+    }
+
+
+def split_open_mouth(crop_happy_2k, mouth_box_2k):
+    """Split open A-mouth ROI into 4 AIUEO layers: mouth_cavity, mouth_tongue, mouth_teeth, mouth_lip_open."""
+    x0, y0, x1, y1 = mouth_box_2k
+    roi = crop_happy_2k[y0:y1, x0:x1].copy()
+    rh, rw = roi.shape[:2]
+    rgb = roi[..., :3]
+    alpha = roi[..., 3]
+    fg = alpha > 20.0
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    sat = rgb.max(axis=-1) - rgb.min(axis=-1)
+
+    yy, _ = np.ogrid[:rh, :rw]
+    fg_ys = np.where(fg)[0]
+    y_mid = float(np.percentile(fg_ys, 45)) if len(fg_ys) else rh * 0.45
+
+    teeth_m = fg & (yy < y_mid + 8) & (lum > 192.0) & (sat < 55.0)
+    tongue_m = fg & (yy > y_mid - 10) & (r > 185.0) & (g > 110.0) & (g < 175.0) & (~teeth_m)
+    fg_er = ndimage.binary_erosion(fg, iterations=4)
+    lip_m = fg & (~fg_er) & (~teeth_m)
+    cavity_m = fg_er | teeth_m | tongue_m
+    cavity_valid = fg_er & (~teeth_m) & (~tongue_m)
+    if np.sum(cavity_valid) < 15:
+        cavity_valid = fg & (lum < 140.0)
+    cavity_rgb = inpaint_nearest_rgb(rgb, cavity_m & (~cavity_valid), cavity_valid, feather_sigma=2.0)
+    cavity_rgba = np.dstack([cavity_rgb, np.where(cavity_m, np.maximum(alpha, 240.0), 0.0)])
+
+    def pack(mask_bool, src_rgba=None):
+        full = np.zeros_like(crop_happy_2k)
+        sub = np.zeros_like(roi)
+        sub[mask_bool] = src_rgba[mask_bool] if src_rgba is not None else roi[mask_bool]
+        full[y0:y1, x0:x1] = sub
+        return full
+
+    return {
+        'mouth_cavity': pack(cavity_m, cavity_rgba),
+        'mouth_tongue': pack(tongue_m),
+        'mouth_teeth': pack(teeth_m),
+        'mouth_lip_open': pack(lip_m),
+    }
 
 
 def resize_rgba(arr, target_w, target_h):
@@ -499,6 +735,8 @@ def reconstruct_from_original(
     wisp_recover_parts=(),
     owner_candidates=(),
     audit_y_limit=None,
+    ghost_underlay_ids=(),
+    refine_open_sheer=True,
 ):
     """
     Single-pass reconstruction pipeline:
@@ -506,6 +744,7 @@ def reconstruct_from_original(
       5B: 100% original-pixel cut on visible regions + screened harmonic Poisson inpaint blending
           + Porter-Duff solving for sheer fabrics and dark-fringe hair/line edges
       5C: Global pure-background overhang clamp + stray original-strand recovery
+      5D: Ghost underlay cleanup under sheer areas + open-air sheer Alpha/RGB exponent fidelity
     """
     W, H = store.W, store.H
     y_lim = audit_y_limit or H
@@ -771,6 +1010,83 @@ def reconstruct_from_original(
         del missed_fg
         gc.collect()
 
+    # --- 5D: Ghost underlay clamp & open-air sheer Alpha/RGB exponent fidelity ---
+    if refine_open_sheer and sheer_parts:
+        if ghost_underlay_ids:
+            sheer_a_only = np.zeros((H, W), dtype=np.float32)
+            for pid in sheer_parts:
+                if pid in store.crops:
+                    bx0, by0, bx1, by1, crop = store.crops[pid]
+                    sa = crop[..., 3] / 255.0
+                    sheer_a_only[by0:by1, bx0:bx1] = sa + sheer_a_only[by0:by1, bx0:bx1] * (1.0 - sa)
+            ghost_zone = np.zeros((H, W), dtype=bool)
+            ghost_zone[:y_lim, :] = (orig_alpha_clean[:y_lim, :] < 230.0) & (sheer_a_only[:y_lim, :] > 0.08)
+            ghost_keep = 1.0 - ndimage.gaussian_filter(ghost_zone.astype(np.float32), sigma=1.2)
+            for upid in ghost_underlay_ids:
+                if upid in store.crops:
+                    bx0, by0, bx1, by1, crop = store.crops[upid]
+                    crop[..., 3] *= ghost_keep[by0:by1, bx0:bx1]
+                    crop[crop[..., 3] < 2.0] = 0.0
+            del sheer_a_only, ghost_zone, ghost_keep
+
+        non_sheer_a = np.zeros((H, W), dtype=np.float32)
+        comp_all = np.zeros((H, W, 4), dtype=np.float32)
+        for pid in vis_ids:
+            bx0, by0, bx1, by1, crop = store.crops[pid]
+            composite_over(comp_all[by0:by1, bx0:bx1], crop, 1.0)
+            if pid not in sheer_set:
+                sa = crop[..., 3] / 255.0
+                non_sheer_a[by0:by1, bx0:bx1] = sa + non_sheer_a[by0:by1, bx0:bx1] * (1.0 - sa)
+
+        open_sheer = np.zeros((H, W), dtype=bool)
+        open_sheer[:y_lim, :] = (
+            (non_sheer_a[:y_lim, :] < 0.06)
+            & (orig_alpha_clean[:y_lim, :] > 8.0)
+            & (orig_alpha_clean[:y_lim, :] < 252.0)
+            & (comp_all[:y_lim, :, 3] > 8.0)
+        )
+        if np.any(open_sheer):
+            target_af = np.clip(orig_alpha_clean / 255.0, 0.0, 0.995)
+            comp_af = np.clip(comp_all[..., 3] / 255.0, 0.01, 0.995)
+            p_exp = np.where(
+                open_sheer,
+                np.clip(np.log(1.0 - target_af) / np.minimum(np.log(1.0 - comp_af), -1e-4), 0.12, 3.0),
+                1.0,
+            )
+            for pid in sheer_parts:
+                if pid not in store.crops:
+                    continue
+                bx0, by0, bx1, by1, crop = store.crops[pid]
+                m_sub = open_sheer[by0:by1, bx0:bx1] & (crop[..., 3] > 4.0)
+                if np.any(m_sub):
+                    a_f = np.clip(crop[..., 3] / 255.0, 0.0, 0.995)
+                    new_a = 1.0 - np.power(1.0 - a_f, p_exp[by0:by1, bx0:bx1])
+                    crop[m_sub, 3] = np.clip(new_a[m_sub] * 255.0, 0.0, 255.0)
+
+            B_sh = np.zeros((H, W, 4), dtype=np.float32)
+            T_sh = np.ones((H, W), dtype=np.float32)
+            trans_sh = {}
+            for pid in reversed(vis_ids):
+                bx0, by0, bx1, by1, crop = store.crops[pid]
+                trans_sh[pid] = T_sh[by0:by1, bx0:bx1].copy()
+                T_sh[by0:by1, bx0:bx1] *= (1.0 - crop[..., 3] / 255.0)
+            for pid in vis_ids:
+                bx0, by0, bx1, by1, crop = store.crops[pid]
+                if pid in sheer_set:
+                    m_top = open_sheer[by0:by1, bx0:bx1] & (trans_sh[pid] > 0.90) & (crop[..., 3] > 6.0)
+                    if np.any(m_top):
+                        a_c = np.maximum(crop[..., 3:4] / 255.0, 0.04)
+                        b_sub = B_sh[by0:by1, bx0:bx1]
+                        b_rgb = b_sub[..., :3]
+                        b_a = b_sub[..., 3:4] / 255.0
+                        out_a = a_c + b_a * (1.0 - a_c)
+                        solved = np.clip((orig_rgb[by0:by1, bx0:bx1] * out_a - b_rgb * b_a * (1.0 - a_c)) / a_c, 0.0, 255.0)
+                        crop[m_top, :3] = solved[m_top]
+                composite_over(B_sh[by0:by1, bx0:bx1], crop, 1.0)
+            del B_sh, T_sh, trans_sh
+        del non_sheer_a, comp_all, open_sheer
+        gc.collect()
+
 
 def emit_parts_and_rig(store, part_meta, out_dir, orig_path, manifest_extra=None):
     """Write tight padded RGBA PNGs + original reference + rig.json."""
@@ -813,7 +1129,7 @@ def emit_parts_and_rig(store, part_meta, out_dir, orig_path, manifest_extra=None
         parts_manifest.append(entry)
 
     manifest = {
-        'modelName': 'Live2D 商业级拆图套件',
+        'modelName': '角色立绘商业级拆图套件',
         'modelEngine': '原生原图直切 + Nano Banana 3 模具 + 泊松无缝补全',
         'version': '1.0.0',
         'canvasWidth': store.W,
@@ -846,8 +1162,9 @@ def run_pixel_audit_and_qa(
     strip_subsets,
     regions=None,
     audit_y_limit=None,
+    dark_rois=None,
 ):
-    """Reload disk PNGs, compute full/regional RGB MAE & leak components, and emit 4 QA strips."""
+    """Reload disk PNGs, compute full/regional RGB MAE, dark-bg & alpha audit, and emit 5 QA images."""
     os.makedirs(qa_dir, exist_ok=True)
     W, H = store.W, store.H
     y_lim = audit_y_limit or H
@@ -958,4 +1275,48 @@ def run_pixel_audit_and_qa(
             strip_img.paste(tile, (idx_s * pw_s, 0))
         strip_img.save(os.path.join(qa_dir, 'sanity_stripped.png'))
 
-    return {'total_mae': total_mae, 'leak_components': len(cc_list)}
+    # 5) Dark-background (#1e2330) & Semi-transparent Alpha QA
+    orig_dark = over_bg(orig_rgba, (30, 35, 48)).astype(np.float32)
+    comp_dark = over_bg(comp_disk, (30, 35, 48)).astype(np.float32)
+    roi_list = list(dark_rois) if dark_rois else [
+        ('face', face_box),
+        ('full_body', (0, 0, W, y_lim)),
+    ]
+    dark_fg_mae, semi_dark_mae = 0.0, 0.0
+    print('[DARK-AUDIT] Dark-bg (#1e2330) & Semi-transparent Alpha Audit:', flush=True)
+    tiles = []
+    for rname, (rx0, ry0, rx1, ry1) in roi_list:
+        oa_r = orig_alpha[ry0:ry1, rx0:rx1]
+        ca_r = comp_disk[ry0:ry1, rx0:rx1, 3]
+        fg_r = (oa_r > 10.0) | (ca_r > 10.0)
+        dr = np.abs(comp_dark[ry0:ry1, rx0:rx1] - orig_dark[ry0:ry1, rx0:rx1])
+        d_mae = float(dr[fg_r].mean()) if np.any(fg_r) else 0.0
+        semi_r = (oa_r > 10.0) & (oa_r < 245.0)
+        s_mae = float(dr[semi_r].mean()) if np.any(semi_r) else 0.0
+        if rname == 'full_body':
+            dark_fg_mae, semi_dark_mae = d_mae, s_mae
+        semi_info = (
+            f'semi_px={int(semi_r.sum())} origA={oa_r[semi_r].mean():.1f} compA={ca_r[semi_r].mean():.1f} semi_darkMAE={s_mae:.2f}'
+            if np.any(semi_r) else 'semi_px=0'
+        )
+        print(f'  {rname:12s}: darkMAE_fg={d_mae:.2f}, {semi_info}', flush=True)
+        if rname != 'full_body' and len(tiles) < 3:
+            o_t = Image.fromarray(orig_dark[ry0:ry1, rx0:rx1].astype(np.uint8))
+            c_t = Image.fromarray(comp_dark[ry0:ry1, rx0:rx1].astype(np.uint8))
+            d_t = Image.fromarray(np.clip(dr * 3.0, 0, 255).astype(np.uint8))
+            tw = max(64, int(round(420 * (rx1 - rx0) / max(1, ry1 - ry0))))
+            row_im = Image.new('RGB', (tw * 3, 420), (30, 35, 48))
+            row_im.paste(o_t.resize((tw, 420), Image.Resampling.LANCZOS), (0, 0))
+            row_im.paste(c_t.resize((tw, 420), Image.Resampling.LANCZOS), (tw, 0))
+            row_im.paste(d_t.resize((tw, 420), Image.Resampling.LANCZOS), (tw * 2, 0))
+            tiles.append(row_im)
+    if tiles:
+        max_w = max(t.width for t in tiles)
+        dark_cmp = Image.new('RGB', (max_w, sum(t.height for t in tiles)), (20, 24, 33))
+        yy_c = 0
+        for t in tiles:
+            dark_cmp.paste(t, (0, yy_c))
+            yy_c += t.height
+        dark_cmp.save(os.path.join(qa_dir, 'diag_dark_compare.png'))
+
+    return {'total_mae': total_mae, 'leak_components': len(cc_list), 'dark_fg_mae': dark_fg_mae, 'semi_dark_mae': semi_dark_mae}

@@ -11,13 +11,15 @@
 | 检查项 | 为什么容易漏 | 处理方式 |
 |---|---|---|
 | **露出的人耳 (`human_ear_L` / `human_ear_R`)** | 脸底提示词通常会移除人耳，若角色同时有兽耳极易忘记给人耳单独建层 | 若原图颊侧/发间露出人耳，**必须**单拆 `human_ear_L/R`（直接从原图提取可见耳廓 + 向鬓发遮挡侧延展 25px 耳根），置于兽耳之上、鬓发之下 |
+| **交叉双腿前后 Z 序** | 交叉站姿或坐姿若默认左右同序会导致膝盖/小腿穿模 | 必须放大审视双腿交叉缝隙，确认真实前腿与后腿 `zIndex`，并为后腿被遮挡小腿内侧向掩盖侧外延 ~20px 补色 |
 | **兽耳 / 头饰 / 呆毛** | 金链/发饰横穿兽耳与刘海 | 兽耳去链补绒 + 头饰独立蓝幕层 |
-| **衣袖与裸臂分离** | 半透明袖、灯笼袖、宽袖会遮住整条手臂 | 拆为「纯裸双臂白底层（后续按肘拆大臂/小臂）」+「纯空心衣袖蓝幕层」+「独立臂环/袖带」 |
-| **双手逐指与掌心补全** | 张开手势或叉腰手势若整块导出无法做手指动画 | 针对每只手从**原生原图**裁出 `1:1` 区域生成 2K 白底特写；有手指交叠遮挡的手掌需补跑一张「去指补全掌心」 |
+| **衣袖与裸臂分离** | 半透明袖、灯笼袖、宽袖会遮住整条手臂；且 `sleeves_only` 与 `shawl_ribbons` 易相互重绘 | 拆为「纯裸双臂白底层（按肘拆大臂/小臂，**并在手腕内收裁净手掌，避免与 2K 手指重影**）」+「纯空心衣袖蓝幕层」+「独立臂环/腕箍」+「纯飘带」，切分前必审图避开重绘区 |
+| **双手逐指与掌心补全** | 张开手势或叉腰手势若整块导出无法做手指动画；白底过宽容差易吞掉掌缘高光 | 针对每只手从**原生原图**裁出 `1:1` 区域生成 2K 白底特写（抠图用较严容差 **`tol=11~12`** 保住掌缘高光）；有手指交叠遮挡的手掌补跑「去指补全掌心」 |
+| **素体安全提示词与髋部轮廓** | 裸露描述易触发生图安全拦截返回空图；切除素体上臂残根时易斜切过深伤及胯部 | 躯干素体提示词写为「**穿着素雅贴身肤米色抹胸连体打底（mannequin bodysuit/leotard）的角色内胆素体**」；裁肩臂残根前先量测原图/模具左右髋宽 `x_min/x_max` |
 | **高跟鞋/靴子与赤足分离** | 脚踝链、鞋带叠在脚背与鞋内衬上 | 拆为「脱鞋赤足双腿白底层（按膝拆大腿/小腿）」+「空心鞋履与脚链蓝幕层（后续分离鞋与脚链并补全鞋内衬）」 |
-| **半透明薄纱 / 飘带 / 白绒** | 白底无法保留真实半透明 Alpha 且易吞白绒 | **强制使用纯蓝幕 `#0044FF`**，并启用 `remove_blue_bg(..., sheer=True)` |
+| **半透明薄纱 / 飘带 / 白绒** | 白底无法保留真实半透明 Alpha 且易吞白绒 | **强制使用纯蓝幕 `#0044FF`**，并启用 `remove_blue_bg(..., sheer=True)`；腕箍等不透明金饰若含半透明荷叶边需收紧切框并用羽化软裁袖层避免 L 形硬缺口 |
 | **独立颈部与动态颈影** | 低头/转头时下颌下方容易露缝 | 躯干层中脖颈向上延展 +40px 以上，程序生成裁剪于 `neck_base` 的 `neck_shadow` |
-| **表情切换层** | Live2D 需支持眨眼、AIUEO 张口、特殊眼效 | 面部 `1:1` 2K 蓝幕三件套：`neutral`（自然五官）、`expr_happy`（微笑闭眼+张口A）、`expr_special`（星芒眼/高光+O/U嘟嘴） |
+| **表情切换层** | 2D 绑定需支持眨眼、AIUEO 张口、特殊眼效 | 面部 `1:1` 2K 蓝幕三件套：`neutral`（自然五官）、`expr_happy`（微笑闭眼+张口A）、`expr_special`（星芒眼/高光+O/U嘟嘴） |
 
 ---
 
@@ -25,7 +27,8 @@
 
 | 目标层材质 | 必须底色 | 抠图参数 |
 |---|---|---|
-| 肤色躯干/双腿/赤足、纯裸双臂、纯净无耳脸底、后发/刘海/鬓发、双手特写 | **纯白底 `#FFFFFF`** | `remove_white_bg(rgb, tol=18.0)` |
+| 肤色躯干/双腿/赤足、纯裸双臂、纯净无耳脸底、后发/刘海/鬓发 | **纯白底 `#FFFFFF`** | `remove_white_bg(rgb, tol=18.0)` |
+| 2K 双手逐指与掌心特写（含高光白边缘） | **纯白底 `#FFFFFF`** | `remove_white_bg(rgb, tol=11.0~12.0)` |
 | 半透明薄纱袖、披帛飘带、发带、胯侧纱片、荷叶边大裙摆、胸下荷叶边 | **纯蓝幕 `#0044FF`** | `remove_blue_bg(rgb, sheer=True)` |
 | 抹胸/前裙片/高跟鞋、立领/白绒兽耳、金属/宝石饰品、耳坠、五官与表情特写 | **纯蓝幕 `#0044FF`** | `remove_blue_bg(rgb, sheer=False)` |
 
@@ -34,7 +37,7 @@
 ## 三、标准提示词公共约束块
 
 ```js
-const STRICT_LOCK = `CRITICAL PIXEL-LOCKED LIVE2D LAYER ISOLATION RULES:
+const STRICT_LOCK = `CRITICAL PIXEL-LOCKED CHARACTER LAYER ISOLATION RULES:
 - Output MUST maintain the EXACT same aspect ratio, framing, scale, pose, and 1:1 pixel coordinates as the reference image so this layer overlays pixel-perfectly on top of/underneath all other layers without shifting.
 - Keep the EXACT same art style, lineart weight, lighting, and palette — do NOT boost saturation, warm the tone, or alter any detail.
 - COMPLETELY INPAINT AND RECONSTRUCT all parts of the target layer occluded behind other layers with natural continuous anatomy, fabric folds, hair strands, and shading — NO cutout holes, NO missing gaps.
@@ -54,7 +57,7 @@ const BG_BLUE = `BACKGROUND: 100% solid, flat, uniform pure chroma-key blue (#00
 1. `layer_01_back_hair`（白底）：仅完整波浪/长后发，移除头颈肩臂躯干并补全被遮挡中后发（后续拆中/左/右 3 束）
 2. `layer_02_hair_ribbons_back`（蓝幕）：脑后发带/蝴蝶结（后续按上下/左右拆束）
 3. `layer_03_skirt_back`（蓝幕）：后层裙摆/披风，移除双腿与前裙并补全整片内衬
-4. `layer_04_body_bare_legs`（白底）：去衣去鞋的纯净内胆躯干 + 向上延展脖颈 + 完整裸腿与赤足（后续拆脖颈/躯干/左右大腿/左右小腿）
+4. `layer_04_body_bare_legs`（白底）：穿着素雅贴身肤米色抹胸连体打底（modest strapless skin-beige mannequin bodysuit/leotard）的角色内胆躯干 + 向上延展 +45px 脖颈 + 完整裸腿与赤足（严禁直写裸露词以防安全拦截；后续拆脖颈/躯干/左右大腿/左右小腿）
 5. `layer_05_bodice_top`（蓝幕）：上衣/抹胸本体与胸下荷叶边（后续拆主体与荷叶边）
 6. `layer_06_skirt_front`（蓝幕）：前裙片/围裙/长摆，移除上方腰链与遮挡手部并补全褶皱
 7. `layer_07_skirt_side_sheer`（蓝幕）：左右胯侧半透明纱片/侧摆（按中线拆左右）
